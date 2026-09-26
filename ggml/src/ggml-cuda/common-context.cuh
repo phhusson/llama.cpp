@@ -194,6 +194,10 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    std::vector<ggml_tensor> dmabuf_tensors;
+#endif
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
