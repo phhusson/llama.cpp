@@ -1634,6 +1634,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_NVFP4:
             switch (tdst) {
