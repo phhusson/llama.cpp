@@ -1622,6 +1622,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         case GGML_TYPE_BF16:
             switch (tdst) {
                 case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
                 case GGML_TYPE_BF16:
                     return true;
                 default:
@@ -1635,6 +1636,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_NVFP4:
