@@ -937,7 +937,8 @@ void process_shaders() {
     }
 
     for (const auto& tname : type_names) {
-        if (tname == "f32" || tname == "f16" || tname == "bf16") {
+        // f8_e4m3 keeps its copy.comp shader, the rest are dequantized by copy_from_quant
+        if (tname == "f32" || tname == "f16" || tname == "bf16" || tname == "f8_e4m3") {
             continue;
         }
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
