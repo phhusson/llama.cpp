@@ -718,13 +718,13 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 }
 
                 struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
-                if (galloc->bufts[p_hn->buffer_id] != galloc->bufts[buffer_id]) {
-                    continue;
-                }
                 if (p_hn->n_children == 1 && p_hn->n_views == 0) {
                     if (ggml_impl_is_view(parent)) {
                         struct ggml_tensor * view_src = parent->view_src;
                         struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+                        if (galloc->bufts[view_src_hn->buffer_id] != galloc->bufts[buffer_id]) {
+                            continue;
+                        }
                         if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0) {
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
                             hn->buffer_id = view_src_hn->buffer_id;
@@ -734,6 +734,9 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                             return;
                         }
                     } else {
+                        if (galloc->bufts[p_hn->buffer_id] != galloc->bufts[buffer_id]) {
+                            continue;
+                        }
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
                         hn->addr = p_hn->addr;

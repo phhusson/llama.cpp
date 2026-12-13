@@ -1396,9 +1396,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
-                        // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
+                        // a lazily read tensor keeps reading rows from the mapping, so it needs a host buffer
+                        if (flags & TENSOR_READ_LAZY) {
+                            buft = ggml_backend_cpu_buffer_type();
+                        } else {
+                            // when overriding to a CPU buffer, consider the extra buffer types
+                            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                        }
+                        if (use_mmap && !(flags & TENSOR_READ_LAZY)) {
                             static std::once_flag once;
                             std::call_once(once, [] {
                                 LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");

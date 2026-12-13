@@ -161,6 +161,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
 
             for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
                 try {
+                    vk_scoped_numa_bind numa_guard;
                     buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
                     buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
                     done = true;
@@ -356,7 +357,7 @@ void ggml_vk_host_free(void * ptr) {
     }
 }
 
-vk_buffer ggml_vk_import_dmabuf(vk_device& device, int fd, size_t size) {
+vk_buffer ggml_vk_import_dmabuf(vk_device& device, int fd, size_t size, bool allow_bda) {
     if (!device->external_memory_fd || !device->external_memory_dma_buf || size == 0) {
         return nullptr;
     }
@@ -371,7 +372,7 @@ vk_buffer ggml_vk_import_dmabuf(vk_device& device, int fd, size_t size) {
         vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
         vk::SharingMode::eExclusive, 0, nullptr);
     buffer_create_info.pNext = &ext_mem_bci;
-    if (device->buffer_device_address) {
+    if (allow_bda && device->buffer_device_address) {
         buffer_create_info.usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
     }
 
@@ -411,7 +412,7 @@ vk_buffer ggml_vk_import_dmabuf(vk_device& device, int fd, size_t size) {
     import_info.pNext = &dedicated_info;
 
     vk::MemoryAllocateFlagsInfo flags_info;
-    if (device->buffer_device_address) {
+    if (allow_bda && device->buffer_device_address) {
         flags_info.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
         dedicated_info.pNext = &flags_info;
     }
@@ -427,7 +428,7 @@ vk_buffer ggml_vk_import_dmabuf(vk_device& device, int fd, size_t size) {
     buf->device = device;
     buf->size = size;
 
-    if (device->buffer_device_address) {
+    if (allow_bda && device->buffer_device_address) {
         const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
         buf->bda_addr = device->device.getBufferAddress(addressInfo);
     }

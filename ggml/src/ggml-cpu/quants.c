@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "vec.h"
 #include "ggml-quants.h"
+#include "../d4e8_codebooks.h"
 #include "quants.h"
 
 #include "arch-fallback.h"
@@ -1447,4 +1448,72 @@ void quantize_row_iq4_nl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
 void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
+}
+
+void quantize_row_d4_int8(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_D4_INT8 == 0);
+    quantize_row_d4_int8_ref(x, (block_d4_int8 *) y, k);
+}
+
+void quantize_row_e8_int8(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8_INT8 == 0);
+    quantize_row_e8_int8_ref(x, (block_e8_int8 *) y, k);
+}
+
+void ggml_vec_dot_d4_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    UNUSED(bs); UNUSED(bx); UNUSED(by);
+    assert(nrc == 1);
+    assert(n % QK_D4_INT8 == 0);
+    const int nb = n / QK_D4_INT8;
+    const block_d4_int8 * GGML_RESTRICT x = (const block_d4_int8 *) vx;
+    const block_q8_0    * GGML_RESTRICT y = (const block_q8_0    *) vy;
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dx = x[ib].d;
+        for (int b32 = 0; b32 < 8; ++b32) {
+            const block_q8_0 * yb = &y[ib * 8 + b32];
+            int32_t sumi = 0;
+            for (int g0 = 0; g0 < 8; ++g0) {
+                const int g = b32 * 8 + g0;
+                const uint8_t * mag = d4_int8_grid[x[ib].shapes[g]];
+                const uint8_t sb = x[ib].signs[g >> 1] >> ((g & 1) * 4);
+                for (int j = 0; j < 4; ++j) {
+                    const int m = (int) mag[j];
+                    const int q = ((sb >> j) & 1) ? -m : m;
+                    sumi += q * (int) yb->qs[g0 * 4 + j];
+                }
+            }
+            sumf += dx * GGML_CPU_FP16_TO_FP32(yb->d) * (float) sumi;
+        }
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_e8_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    UNUSED(bs); UNUSED(bx); UNUSED(by);
+    assert(nrc == 1);
+    assert(n % QK_E8_INT8 == 0);
+    const int nb = n / QK_E8_INT8;
+    const block_e8_int8 * GGML_RESTRICT x = (const block_e8_int8 *) vx;
+    const block_q8_0    * GGML_RESTRICT y = (const block_q8_0    *) vy;
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dx = x[ib].d;
+        for (int b32 = 0; b32 < 8; ++b32) {
+            const block_q8_0 * yb = &y[ib * 8 + b32];
+            int32_t sumi = 0;
+            for (int g0 = 0; g0 < 4; ++g0) {
+                const int g = b32 * 4 + g0;
+                const uint8_t * mag = e8_int8_grid[x[ib].shapes[g]];
+                const uint8_t sb = x[ib].signs[g];
+                for (int j = 0; j < 8; ++j) {
+                    const int m = (int) mag[j];
+                    const int q = ((sb >> j) & 1) ? -m : m;
+                    sumi += q * (int) yb->qs[g0 * 8 + j];
+                }
+            }
+            sumf += dx * GGML_CPU_FP16_TO_FP32(yb->d) * (float) sumi;
+        }
+    }
+    *s = sumf;
 }

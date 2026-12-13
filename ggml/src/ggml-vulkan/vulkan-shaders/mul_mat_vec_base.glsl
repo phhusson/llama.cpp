@@ -120,11 +120,13 @@ void store_output(const uint j, const uint n, const uint d_offset, const uint fi
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
         const uint expert_i0 = gl_GlobalInvocationID.y;
-        value *= FLOAT_TYPE(data_fuse0[expert_i0]);
+        const uint sidx = ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0_BATCH) != 0) ? (expert_i0 + p.expert_i1 * p.nei0) : expert_i0;
+        value *= FLOAT_TYPE(data_fuse0[sidx]);
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
         const uint expert_i0 = gl_GlobalInvocationID.y;
-        value *= FLOAT_TYPE(data_fuse1[expert_i0]);
+        const uint sidx = ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1_BATCH) != 0) ? (expert_i0 + p.expert_i1 * p.nei0) : expert_i0;
+        value *= FLOAT_TYPE(data_fuse1[sidx]);
     }
     if (expert_skip) {
         value = FLOAT_TYPE(0);
@@ -179,8 +181,11 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
     }
 }
 #else
+#if !defined(MUL_MAT_ID_COALESCED)
 shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+#endif
 
+#if !defined(MUL_MAT_ID_COALESCED)
 void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     // subgroupAdd is probably faster on devices that support it,
     // particularly when the workgroup has more than one subgroup
@@ -241,6 +246,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     }
 #endif
 }
+#endif // !defined(MUL_MAT_ID_COALESCED)
 #endif
 
 // Each row group uses num_blocks_per_row groups of 16 threads. Its row offset is rs = ix / num_blocks_per_row.

@@ -6,6 +6,9 @@
 #ifdef USE_SUBGROUPS
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#ifdef QBLOCK_G128
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #define INVOCATION_ID gl_SubgroupInvocationID.x
 #else
@@ -74,7 +77,11 @@ void quantize(const uint wgid) {
 
     const float amax = shmem[block_in_wg * 8];
 #else
+#ifdef QBLOCK_G128
+    const float amax = subgroupMax(thread_max);
+#else
     const float amax = subgroupClusteredMax(thread_max, 8);
+#endif
 #endif
 
     const float d = amax / 127.0;
@@ -91,6 +98,12 @@ void quantize(const uint wgid) {
     barrier();
 #endif
 
+#if defined(QBLOCK_G128) && defined(QBLOCK_X4)
+    // Q8_128 is only consumed by symmetric D4_INT8 kernels which never read ds.y (block sum).
+    if (iqs == 0) {
+        data_b[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, 0.0f));
+    }
+#else
     // Calculate the sum for each block
     const float thread_sum = vals.x + vals.y + vals.z + vals.w;
 #ifndef USE_SUBGROUPS
@@ -116,6 +129,7 @@ void quantize(const uint wgid) {
         data_b[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, sum * d));
 #endif
     }
+#endif
 }
 
 void main() {

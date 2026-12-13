@@ -2224,6 +2224,128 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    if (arch == LLM_ARCH_QWEN4EXP && ggml_backend_dev_by_name("AMDXDNA0") && ggml_backend_dev_by_name("Vulkan0")) {
+        const int64_t start_us = ggml_time_us();
+        std::vector<ggml_tensor *> weights;
+        for (const auto & entry : tensors_by_name) {
+            ggml_tensor * w = entry.second;
+            if (w->type == GGML_TYPE_Q3_K && w->ne[0] >= 2560 && w->ne[1] >= 2560 &&
+                    w->ne[0] % 256 == 0 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                    !w->view_src && ggml_is_contiguous(w) && w->buffer &&
+                    entry.first.rfind("blk.", 0) == 0 && strcmp(ggml_backend_buffer_name(w->buffer), "DMA_BUF") == 0) {
+                weights.push_back(w);
+            }
+        }
+        if (!weights.empty()) {
+            ggml_context_ptr cache_ctx(ggml_init({ggml_tensor_overhead() * weights.size(), nullptr, true}));
+            if (!cache_ctx) throw std::runtime_error("Q3 cache context allocation failed");
+            std::vector<ggml_tensor *> cached;
+            for (ggml_tensor * w : weights) {
+                ggml_tensor * q8 = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_Q8_0, w->ne[0], w->ne[1]);
+                const std::string name = std::string("q8_cache.") + w->name;
+                if (name.size() >= GGML_MAX_NAME) throw std::runtime_error("Q3 cache tensor name is too long");
+                ggml_set_name(q8, name.c_str());
+                cached.push_back(q8);
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weights[0]->buffer);
+            ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(cache_ctx.get(), buft));
+            if (!buffer) throw std::runtime_error("Q3 cache buffer allocation failed");
+            ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            size_t original_bytes = 0, cache_bytes = 0;
+            for (size_t index = 0; index < weights.size(); ++index) {
+                ggml_tensor * w = weights[index];
+                ggml_tensor * q8 = cached[index];
+                std::vector<char> raw(ggml_nbytes(w)), converted(ggml_nbytes(q8));
+                std::vector<float> decoded(ggml_nelements(w)), checked(decoded.size());
+                ggml_backend_tensor_get(w, raw.data(), 0, raw.size());
+                ggml_get_type_traits(GGML_TYPE_Q3_K)->to_float(raw.data(), decoded.data(), decoded.size());
+                for (size_t block = 0; block < decoded.size() / 256; ++block) {
+                    ggml_fp16_t scale_bits;
+                    std::memcpy(&scale_bits, raw.data() + block * 110 + 108, sizeof(scale_bits));
+                    scale_bits ^= 0x8000;
+                    const float scale = ggml_fp16_to_fp32(scale_bits);
+                    if (!std::isfinite(scale)) throw std::runtime_error("nonfinite Q3 cache scale");
+                    for (unsigned part = 0; part < 8; ++part) {
+                        char * target = converted.data() + (block * 8 + part) * 34;
+                        std::memcpy(target, &scale_bits, sizeof(scale_bits));
+                        for (unsigned i = 0; i < 32; ++i) {
+                            const float value = decoded[block * 256 + part * 32 + i];
+                            const float coefficient = scale == 0 ? 0 : std::round(value / scale);
+                            if (!(coefficient >= -128 && coefficient <= 127 && coefficient * scale == value)) {
+                                throw std::runtime_error("inexact Q3 cache conversion");
+                            }
+                            const int8_t quant = int8_t(coefficient);
+                            std::memcpy(target + 2 + i, &quant, sizeof(quant));
+                        }
+                    }
+                }
+                ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(converted.data(), checked.data(), checked.size());
+                if (decoded != checked) throw std::runtime_error("Q3 cache decode mismatch");
+                ggml_backend_tensor_set(q8, converted.data(), 0, converted.size());
+                const auto precision = prec_policy.prec_src1.find(w);
+                if (precision != prec_policy.prec_src1.end()) prec_policy.prec_src1.emplace(q8, precision->second);
+                tensors_by_name.emplace_back(q8->name, q8);
+                original_bytes += raw.size();
+                cache_bytes += converted.size();
+            }
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buffer));
+            pimpl->ctxs_bufs.emplace_back(std::move(cache_ctx), std::move(buffers));
+            LLAMA_LOG_INFO("Q3 cache: tensors=%zu original_bytes=%zu cache_bytes=%zu load_ms=%.3f\n", weights.size(), original_bytes, cache_bytes, (ggml_time_us() - start_us) / 1000.0);
+        }
+    }
+
+    if (arch == LLM_ARCH_QWEN4EXP && ggml_backend_dev_by_name("AMDXDNA0") && ggml_backend_dev_by_name("Vulkan0")) {
+        const int64_t start_us = ggml_time_us();
+        std::vector<ggml_tensor *> weights;
+        for (const auto & entry : tensors_by_name) {
+            ggml_tensor * w = entry.second;
+            if ((w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K) && std::strstr(w->name, ".attn_gate.weight") == nullptr && w->ne[0] >= 2560 && w->ne[1] >= 2560 &&
+                    w->ne[0] % 256 == 0 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                    !w->view_src && ggml_is_contiguous(w) && w->buffer &&
+                    entry.first.rfind("blk.", 0) == 0 && strcmp(ggml_backend_buffer_name(w->buffer), "DMA_BUF") == 0) {
+                weights.push_back(w);
+            }
+        }
+        if (!weights.empty()) {
+            ggml_context_ptr cache_ctx(ggml_init({ggml_tensor_overhead() * weights.size(), nullptr, true}));
+            if (!cache_ctx) throw std::runtime_error("Dense Q8 cache context allocation failed");
+            std::vector<ggml_tensor *> cached;
+            for (ggml_tensor * w : weights) {
+                ggml_tensor * q8 = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_Q8_0, w->ne[0], w->ne[1]);
+                const std::string name = std::string("q8_dense_cache.") + w->name;
+                if (name.size() >= GGML_MAX_NAME) throw std::runtime_error("Dense Q8 cache tensor name is too long");
+                ggml_set_name(q8, name.c_str());
+                cached.push_back(q8);
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weights[0]->buffer);
+            ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(cache_ctx.get(), buft));
+            if (!buffer) throw std::runtime_error("Dense Q8 cache buffer allocation failed");
+            ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            size_t original_bytes = 0, cache_bytes = 0;
+            for (size_t index = 0; index < weights.size(); ++index) {
+                ggml_tensor * w = weights[index];
+                ggml_tensor * q8 = cached[index];
+                std::vector<char> raw(ggml_nbytes(w)), converted;
+                ggml_backend_tensor_get(w, raw.data(), 0, raw.size());
+                std::vector<float> decoded(ggml_nelements(w));
+                ggml_get_type_traits(w->type)->to_float(raw.data(), decoded.data(), decoded.size());
+                converted.resize(ggml_nbytes(q8));
+                ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(decoded.data(), converted.data(), decoded.size());
+                ggml_backend_tensor_set(q8, converted.data(), 0, converted.size());
+                const auto precision = prec_policy.prec_src1.find(w);
+                if (precision != prec_policy.prec_src1.end()) prec_policy.prec_src1.emplace(q8, precision->second);
+                tensors_by_name.emplace_back(q8->name, q8);
+                original_bytes += raw.size();
+                cache_bytes += converted.size();
+            }
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buffer));
+            pimpl->ctxs_bufs.emplace_back(std::move(cache_ctx), std::move(buffers));
+            LLAMA_LOG_INFO("Dense Q8 cache: tensors=%zu original_bytes=%zu cache_bytes=%zu load_ms=%.3f\n", weights.size(), original_bytes, cache_bytes, (ggml_time_us() - start_us) / 1000.0);
+        }
+    }
+
     return true;
 }
 
@@ -2335,6 +2457,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+                "hc_attn_up", "hc_ffn_up",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
             };
@@ -2435,6 +2558,13 @@ void llama_model_base::load_tensors_hadamard() {
                 }
             }
             if (weight == nullptr) {
+                // Skip optional NextN/MTP layer weights when MTP is not loaded (e.g. blk.40.*)
+                if (weight_name.rfind("blk.", 0) == 0) {
+                    const int blk_id = std::atoi(weight_name.c_str() + 4);
+                    if (blk_id >= (int) hparams.n_layer()) {
+                        continue;
+                    }
+                }
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
             }
             if (weight->ne[0] % block_size != 0) {
@@ -4434,6 +4564,33 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     const ggml_tensor * tensor = model->tok_embd;
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        if (tokens[i] < 0 || tokens[i] >= tensor->ne[1]) {
+            return 0;
+        }
+        llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
+    }
+
+    return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+uint32_t llama_model_get_output_rows_range(const struct llama_model * model, int64_t row0, int64_t n_rows, float * out) {
+    const ggml_tensor * tensor = model->output ? model->output : model->tok_embd;
+    if (model->vocab.n_tokens() == 0 || tensor == nullptr || out == nullptr || row0 < 0 || n_rows <= 0 || row0 + n_rows > tensor->ne[1]) {
+        return 0;
+    }
+
+    llama_tensor_rows_to_f32(tensor, row0, n_rows, out);
+
+    return (uint32_t) ((size_t) n_rows * tensor->ne[0]);
+}
+
+uint32_t llama_model_get_output_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out) {
+    const ggml_tensor * tensor = model->output ? model->output : model->tok_embd;
+    if (model->vocab.n_tokens() == 0 || tensor == nullptr || tokens == nullptr || out == nullptr) {
+        return 0;
+    }
+
     for (uint32_t i = 0; i < n_tokens; i++) {
         if (tokens[i] < 0 || tokens[i] >= tensor->ne[1]) {
             return 0;

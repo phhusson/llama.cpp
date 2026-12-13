@@ -8,6 +8,7 @@ layout(constant_id = 0) const uint BLOCK_SIZE = 32;
 layout(constant_id = 1) const uint TOKENS_PER_WG = 16;
 layout(constant_id = 2) const bool APPLY_BIAS = false;
 layout(constant_id = 3) const bool APPLY_SILU = false;
+layout(constant_id = 4) const bool DIRECT_CONCAT = false;
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
 
@@ -21,6 +22,7 @@ layout(push_constant) uniform PushConstants {
     uint nb11;
     uint dst_nb0; uint dst_nb1; uint dst_nb2;
     uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+    uint x_nb1; uint x_nb2;
 #ifdef EPILOGUE
     uint epilogue_offs[EPILOGUE_NUM_SLOTS];
 #endif
@@ -32,42 +34,187 @@ layout(push_constant) uniform PushConstants {
 #include "store_hook.glsl"
 #endif
 
+#define SSM_TILE_C 32u
+#define SSM_TILE_T 16u
+#define SSM_MAX_NC 12u
+#define SSM_SH_STRIDE 29u // >= 16 + 11, odd to eliminate LDS bank conflicts
+#define DIRECT_T_STEP 32u
+
+shared float sh_src[SSM_TILE_C * SSM_SH_STRIDE];
+shared float sh_w[SSM_TILE_C * SSM_MAX_NC];
+
 void main() {
+    if (DIRECT_CONCAT) {
+        // Fused concat(state[nc-1, nr, n_s], transpose(x[nr, n_t, n_s]), dim=0) -> ssm_conv (-> silu).
+        // binding 0 = state, binding 1 = kernel w[nc, nr], binding 2 = x[nr, n_t, n_s], binding 3 = dst[nr, n_t, n_s].
+        const uint c       = gl_GlobalInvocationID.x;
+        const uint t_start = (gl_WorkGroupID.y * gl_WorkGroupSize.y + gl_LocalInvocationID.y) * DIRECT_T_STEP;
+        const uint s       = gl_WorkGroupID.z;
+        if (c >= nr || t_start >= n_t || s >= n_s) {
+            return;
+        }
+
+        const uint w_base     = c * (nb11 / 4u);
+        const uint x_t_stride = x_nb1 / 4u;
+        const uint x_base     = s * (x_nb2 / 4u) + c;
+        const uint d_t_stride = dst_nb1 / 4u;
+        const uint d_base     = s * (dst_nb2 / 4u) + c;
+        const uint st_base    = s * (nb02 / 4u) + c * (nb01 / 4u);
+        const uint t_end      = min(t_start + DIRECT_T_STEP, n_t);
+
+        if (nc == 4u) {
+            const float w0 = src1[w_base + 0u];
+            const float w1 = src1[w_base + 1u];
+            const float w2 = src1[w_base + 2u];
+            const float w3 = src1[w_base + 3u];
+
+            float v0 = (t_start >= 3u) ? bias[x_base + (t_start - 3u) * x_t_stride] : src0[st_base + t_start];
+            float v1 = (t_start >= 2u) ? bias[x_base + (t_start - 2u) * x_t_stride] : src0[st_base + t_start + 1u];
+            float v2 = (t_start >= 1u) ? bias[x_base + (t_start - 1u) * x_t_stride] : src0[st_base + t_start + 2u];
+
+            for (uint t = t_start; t < t_end; ++t) {
+                const float v3 = bias[x_base + t * x_t_stride];
+                float sum = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3;
+                if (APPLY_SILU) {
+                    sum = sum / (1.0f + exp(-sum));
+                }
+                dst[d_base + t * d_t_stride] = sum;
+                v0 = v1;
+                v1 = v2;
+                v2 = v3;
+            }
+        } else {
+            const uint hist = nc - 1u;
+            float w[SSM_MAX_NC];
+            float h[SSM_MAX_NC];
+            for (uint k = 0u; k < nc; ++k) {
+                w[k] = src1[w_base + k];
+            }
+            for (uint k = 0u; k < hist; ++k) {
+                const uint lin = t_start + k;
+                h[k] = (lin < hist) ? src0[st_base + lin] : bias[x_base + (lin - hist) * x_t_stride];
+            }
+            for (uint t = t_start; t < t_end; ++t) {
+                const float cur = bias[x_base + t * x_t_stride];
+                float sum = 0.0f;
+                for (uint k = 0u; k < hist; ++k) {
+                    sum += h[k] * w[k];
+                }
+                sum += cur * w[hist];
+                if (APPLY_SILU) {
+                    sum = sum / (1.0f + exp(-sum));
+                }
+                dst[d_base + t * d_t_stride] = sum;
+                for (uint k = 0u; k + 1u < hist; ++k) {
+                    h[k] = h[k + 1u];
+                }
+                if (hist > 0u) {
+                    h[hist - 1u] = cur;
+                }
+            }
+        }
+        return;
+    }
+
     const uint i1 = gl_GlobalInvocationID.x;
     const uint i2 = gl_WorkGroupID.y * TOKENS_PER_WG + gl_LocalInvocationID.y;
     const uint i3 = gl_WorkGroupID.z;
 
-    if (i1 >= nr || i2 >= n_t || i3 >= n_s) {
-        return;
-    }
+    if (nc <= SSM_MAX_NC && n_t >= 4u && BLOCK_SIZE == SSM_TILE_C && TOKENS_PER_WG == SSM_TILE_T) {
+        const uint c_base = gl_WorkGroupID.x * SSM_TILE_C;
+        const uint t_base = gl_WorkGroupID.y * SSM_TILE_T;
+        const uint tid    = gl_LocalInvocationID.y * SSM_TILE_C + gl_LocalInvocationID.x;
+        const uint lc     = tid >> 4;   // 0..31 (channel within tile)
+        const uint lt     = tid & 15u;  // 0..15 (consecutive tokens -> coalesced 64B loads)
+        const uint ch     = c_base + lc;
+        const uint nb01_f = nb01 / 4u;
+        const uint nb02_f = nb02 / 4u;
+        const uint t_lim  = n_t + nc - 1u;
 
-    const uint src0_base = i3 * (nb02 / 4) + i2 + i1 * (nb01 / 4);
-    const uint src1_base = i1 * (nb11 / 4);
-
-    float sum = 0.0;
-
-    if (nc == 4) {
-        sum = dot(
-            vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
-            vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])
-        );
-    } else {
-        [[unroll]] for (uint i0 = 0; i0 < nc; i0++) {
-            sum += src0[src0_base + i0] * src1[src1_base + i0];
+        if (ch < nr && i3 < n_s) {
+            const uint row_off = i3 * nb02_f + ch * nb01_f;
+            const uint tk0 = t_base + lt;
+            if (tk0 < t_lim) {
+                sh_src[lc * SSM_SH_STRIDE + lt] = src0[row_off + tk0];
+            }
+            if (lt + 1u < nc) {
+                const uint tk1 = t_base + SSM_TILE_T + lt;
+                if (tk1 < t_lim) {
+                    sh_src[lc * SSM_SH_STRIDE + SSM_TILE_T + lt] = src0[row_off + tk1];
+                }
+            }
+            if (lt < nc) {
+                sh_w[lc * SSM_MAX_NC + lt] = src1[ch * (nb11 / 4u) + lt];
+            }
         }
-    }
 
-    if (APPLY_BIAS) {
-        sum += bias[i1];
-    }
-    if (APPLY_SILU) {
-        sum = sum / (1.0f + exp(-sum));
-    }
+        barrier();
+
+        if (i1 < nr && i2 < n_t && i3 < n_s) {
+            const uint lx = gl_LocalInvocationID.x;
+            const uint ly = gl_LocalInvocationID.y;
+            const uint sh_base = lx * SSM_SH_STRIDE + ly;
+            const uint w_sh    = lx * SSM_MAX_NC;
+
+            float sum = 0.0;
+            if (nc == 4u) {
+                sum = dot(
+                    vec4(sh_src[sh_base], sh_src[sh_base + 1u], sh_src[sh_base + 2u], sh_src[sh_base + 3u]),
+                    vec4(sh_w[w_sh], sh_w[w_sh + 1u], sh_w[w_sh + 2u], sh_w[w_sh + 3u])
+                );
+            } else {
+                [[unroll]] for (uint i0 = 0u; i0 < nc; i0++) {
+                    sum += sh_src[sh_base + i0] * sh_w[w_sh + i0];
+                }
+            }
+
+            if (APPLY_BIAS) {
+                sum += bias[i1];
+            }
+            if (APPLY_SILU) {
+                sum = sum / (1.0f + exp(-sum));
+            }
 
 #ifdef EPILOGUE
-    store_result((i3 * n_t + i2) * nr + i1, sum);
+            store_result((i3 * n_t + i2) * nr + i1, sum);
 #else
-    const uint dst_idx = i3 * (dst_nb2 / 4) + i2 * (dst_nb1 / 4) + i1;
-    dst[dst_idx] = sum;
+            const uint dst_idx = i3 * (dst_nb2 / 4u) + i2 * (dst_nb1 / 4u) + i1;
+            dst[dst_idx] = sum;
 #endif
+        }
+    } else {
+        if (i1 >= nr || i2 >= n_t || i3 >= n_s) {
+            return;
+        }
+
+        const uint src0_base = i3 * (nb02 / 4) + i2 + i1 * (nb01 / 4);
+        const uint src1_base = i1 * (nb11 / 4);
+
+        float sum = 0.0;
+
+        if (nc == 4) {
+            sum = dot(
+                vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
+                vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])
+            );
+        } else {
+            [[unroll]] for (uint i0 = 0; i0 < nc; i0++) {
+                sum += src0[src0_base + i0] * src1[src1_base + i0];
+            }
+        }
+
+        if (APPLY_BIAS) {
+            sum += bias[i1];
+        }
+        if (APPLY_SILU) {
+            sum = sum / (1.0f + exp(-sum));
+        }
+
+#ifdef EPILOGUE
+        store_result((i3 * n_t + i2) * nr + i1, sum);
+#else
+        const uint dst_idx = i3 * (dst_nb2 / 4) + i2 * (dst_nb1 / 4) + i1;
+        dst[dst_idx] = sum;
+#endif
+    }
 }

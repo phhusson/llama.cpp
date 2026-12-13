@@ -619,6 +619,7 @@ ggml_add_backend(OpenCL)
 ggml_add_backend(Hexagon)
 ggml_add_backend(ZenDNN)
 ggml_add_backend(OPENVINO)
+ggml_add_backend(AMDXDNA)
 ggml_add_backend(FAKENPU)
 ggml_add_backend(ROCKET)
 

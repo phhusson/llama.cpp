@@ -9,7 +9,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_cooperative_matrix : enable
+#ifndef NO_MAINTENANCE1
 #extension GL_EXT_cooperative_matrix_maintenance1 : enable
+#endif
 
 // Chunked gated-delta-net prefill (non-KDA, S_v == D == 128, K == 1), port of CUDA PR 29353.
 // State in register tiles, mirrored ([D x V]) for the projections.
@@ -25,8 +27,11 @@
 #endif
 #define NSUB 16        // subgroups per workgroup
 layout(constant_id = 0) const uint WGS = NSUB * 32;   // NSUB * subgroup size
+layout(constant_id = 1) const uint GDN_BF16_1X = 0;   // 1 = single bf16 WMMA (3x fewer WMMAs)
 #define KT 16          // K-tile width for deep (K=D) matmuls (bf16 cm: m16n16k16 only)
+#ifndef PAD
 #define PAD 8          // shared padding to break COL-load bank conflicts (keep LDP*2 a multiple of 16B)
+#endif
 #define LDP (D + PAD)
 
 // GMEM_MIRROR: state mirror in a gmem scratch buffer (too big for shared)
@@ -52,6 +57,17 @@ layout(binding = 7)  coherent buffer MirrorBuf { OPD data_mirror[]; };
 #endif
 #endif
 
+#ifdef GDN_SINGLE_BF16
+shared OPD sh_qh[C * LDP];
+shared OPD sh_kh[C * LDP];
+#ifndef GMEM_MIRROR
+shared OPD sh_sh[LDP * V];
+#endif
+shared OPD sh_dh[C * V];
+shared OPD sh_soh[C * V];
+shared OPD sh_ph[C * C];
+shared OPD sh_ih[C * C];
+#else
 shared OPD sh_qh[C * LDP], sh_ql[C * LDP];   // q*scale hi/lo (D padded)
 shared OPD sh_kh[C * LDP], sh_kl[C * LDP];   // k hi/lo (D padded)
 #ifndef GMEM_MIRROR
@@ -61,7 +77,8 @@ shared OPD sh_dh[C * V], sh_dl[C * V];   // delta (pre-inv) / delta2 [C x V] row
 shared OPD sh_soh[C * V], sh_sol[C * V]; // solved [C x V] row-major
 shared OPD sh_ph[C * C], sh_pl[C * C];   // decayed P
 shared OPD sh_ih[C * C], sh_il[C * C];   // (I + L)^-1
-#ifdef GDN_REPLAY
+#endif
+#if defined(GDN_REPLAY) && !defined(NO_MAINTENANCE1)
 // Replay partial dots and the triangular solve use this scratch at different times.
 shared uint sh_lower[(D / TM) * V];
 #else
@@ -69,6 +86,18 @@ shared uint sh_lower[C * C];
 #endif
 
 shared float sh_prefix[C], sh_beta[C], sh_ep[C], sh_carry[C];
+
+#ifdef NO_MAINTENANCE1
+#ifdef BF16ACC
+#define SH_TMP_SUBS (VT > (2 * CT) ? VT : (2 * CT))
+#define SH_TMP_SLOT_VSG (sg - 2 * CT)
+#else
+#define SH_TMP_SUBS NSUB
+#define SH_TMP_SLOT_VSG sg
+#endif
+shared float sh_tmp[SH_TMP_SUBS * TM * TN];
+#define SG_SHMEM_BARRIER() controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
+#endif
 
 #define SG   gl_ScopeSubgroup
 #define MUA  gl_MatrixUseA
@@ -78,18 +107,39 @@ shared float sh_prefix[C], sh_beta[C], sh_ep[C], sh_carry[C];
 #define COL  gl_CooperativeMatrixLayoutColumnMajor
 
 
-// 3x bf16 product accumulated into acc (hi/lo split for ~fp32 accuracy).
+#ifdef GDN_SINGLE_BF16
+#define PRODUCT_1X(acc, ah, bh) acc = coopMatMulAdd(ah, bh, acc)
+#else
+// 3x bf16 product accumulated into acc (hi/lo split for ~fp32 accuracy), or 1x bf16 when GDN_BF16_1X != 0.
 #define PRODUCT(acc, ah, al, bh, bl) \
-    acc = coopMatMulAdd(al, bh, acc); \
-    acc = coopMatMulAdd(ah, bl, acc); \
-    acc = coopMatMulAdd(ah, bh, acc);
+    if (GDN_BF16_1X != 0u) { \
+        acc = coopMatMulAdd(ah, bh, acc); \
+    } else { \
+        acc = coopMatMulAdd(al, bh, acc); \
+        acc = coopMatMulAdd(ah, bl, acc); \
+        acc = coopMatMulAdd(ah, bh, acc); \
+    }
 
 void split(const float x, out OPD h, out OPD l) {
     h = OPD(x);
     l = OPD(x - float(h));
 }
+#endif
 
 #ifdef BF16ACC
+#ifdef GDN_SINGLE_BF16
+#define SPLIT_STORE_1X(m, arr_h, off_h, ld, layout) { \
+    const coopmat<OPD, SG, TM, TN, MACC> h_ = coopmat<OPD, SG, TM, TN, MACC>(m); \
+    coopMatStore(h_, arr_h, off_h, ld, layout); \
+}
+#ifdef GMEM_MIRROR
+#define STORE_MIRROR(m, off) SPLIT_STORE_1X(m, data_mirror, mir_h + off, LDP, COL)
+#else
+#define STORE_MIRROR(m, off) SPLIT_STORE_1X(m, sh_sh, off, LDP, COL)
+#endif
+#define STORE_DELTA(m, off)  SPLIT_STORE_1X(m, sh_dh, off, V, ROW)
+#define STORE_SOLVED(m, off) SPLIT_STORE_1X(m, sh_soh, off, V, ROW)
+#else
 // split through a bf16 accumulator
 #define SPLIT_STORE(m, arr_h, off_h, arr_l, off_l, ld, layout) { \
     const coopmat<OPD, SG, TM, TN, MACC> h_ = coopmat<OPD, SG, TM, TN, MACC>(m); \
@@ -105,6 +155,56 @@ void split(const float x, out OPD h, out OPD l) {
 #endif
 #define STORE_DELTA(m, off)  SPLIT_STORE(m, sh_dh, off, sh_dl, off, V, ROW)
 #define STORE_SOLVED(m, off) SPLIT_STORE(m, sh_soh, off, sh_sol, off, V, ROW)
+#endif
+#else
+#ifdef NO_MAINTENANCE1
+#ifdef GMEM_MIRROR
+#define STORE_MIRROR(m, off) { \
+    const uint base_t = sg * 256u; \
+    coopMatStore(m, sh_tmp, base_t, 16u, ROW); \
+    SG_SHMEM_BARRIER(); \
+    [[unroll]] for (uint e_ = gl_SubgroupInvocationID; e_ < 256u; e_ += gl_SubgroupSize) { \
+        const uint r_ = e_ >> 4; const uint c_ = e_ & 15u; \
+        const uint idx_ = mir_h + (off) + c_ * LDP + r_; \
+        split(sh_tmp[base_t + e_], data_mirror[idx_], data_mirror[idx_ + LDP * V]); \
+    } \
+    SG_SHMEM_BARRIER(); \
+}
+#else
+#define STORE_MIRROR(m, off) { \
+    const uint base_t = sg * 256u; \
+    coopMatStore(m, sh_tmp, base_t, 16u, ROW); \
+    SG_SHMEM_BARRIER(); \
+    [[unroll]] for (uint e_ = gl_SubgroupInvocationID; e_ < 256u; e_ += gl_SubgroupSize) { \
+        const uint r_ = e_ >> 4; const uint c_ = e_ & 15u; \
+        const uint idx_ = (off) + c_ * LDP + r_; \
+        split(sh_tmp[base_t + e_], sh_sh[idx_], sh_sl[idx_]); \
+    } \
+    SG_SHMEM_BARRIER(); \
+}
+#endif
+#define STORE_DELTA(m, off) { \
+    const uint base_t = sg * 256u; \
+    coopMatStore(m, sh_tmp, base_t, 16u, ROW); \
+    SG_SHMEM_BARRIER(); \
+    [[unroll]] for (uint e_ = gl_SubgroupInvocationID; e_ < 256u; e_ += gl_SubgroupSize) { \
+        const uint r_ = e_ >> 4; const uint c_ = e_ & 15u; \
+        const uint idx_ = (off) + r_ * V + c_; \
+        split(sh_tmp[base_t + e_], sh_dh[idx_], sh_dl[idx_]); \
+    } \
+    SG_SHMEM_BARRIER(); \
+}
+#define STORE_SOLVED(m, off) { \
+    const uint base_t = sg * 256u; \
+    coopMatStore(m, sh_tmp, base_t, 16u, ROW); \
+    SG_SHMEM_BARRIER(); \
+    [[unroll]] for (uint e_ = gl_SubgroupInvocationID; e_ < 256u; e_ += gl_SubgroupSize) { \
+        const uint r_ = e_ >> 4; const uint c_ = e_ & 15u; \
+        const uint idx_ = (off) + r_ * V + c_; \
+        split(sh_tmp[base_t + e_], sh_soh[idx_], sh_sol[idx_]); \
+    } \
+    SG_SHMEM_BARRIER(); \
+}
 #else
 // split per element
 #ifdef GMEM_MIRROR
@@ -138,22 +238,32 @@ float SplitRowSO(const in uint32_t r, const in uint32_t c, const in float elem, 
 #define STORE_DELTA(m, off)  coopMatPerElementEXT(m, m, SplitRowD, off)
 #define STORE_SOLVED(m, off) coopMatPerElementEXT(m, m, SplitRowSO, off)
 #endif
+#endif
 
 #ifdef GMEM_MIRROR
+#ifdef GDN_SINGLE_BF16
+#define LOAD_S_1X(h, off) coopMatLoad(h, data_mirror, mir_h + off, LDP, COL)
+#else
 #define LOAD_S(h, l, off) \
     coopMatLoad(h, data_mirror, mir_h + off, LDP, COL); \
     coopMatLoad(l, data_mirror, mir_l + off, LDP, COL);
+#endif
 // mirror is workgroup-private
 #define MIRROR_BARRIER() controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, \
                                         gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, \
                                         gl_SemanticsAcquireRelease)
 #else
+#ifdef GDN_SINGLE_BF16
+#define LOAD_S_1X(h, off) coopMatLoad(h, sh_sh, off, LDP, COL)
+#else
 #define LOAD_S(h, l, off) \
     coopMatLoad(h, sh_sh, off, LDP, COL); \
     coopMatLoad(l, sh_sl, off, LDP, COL);
+#endif
 #define MIRROR_BARRIER() barrier()
 #endif
 
+#ifndef NO_MAINTENANCE1
 float StoreOut(const in uint32_t r, const in uint32_t c, const in float elem,
                const in uint32_t out_base, const in uint32_t valid) {
     if (r < valid) {
@@ -202,6 +312,7 @@ float StorePmat(const in uint32_t r, const in uint32_t c, const in float elem,
     split(v, sh_ph[r * C + cc], sh_pl[r * C + cc]);
     return elem;
 }
+#endif
 
 void prefetch(const uint t0, const uint iq1, const uint iq3, const uint seq_id, const uint head_id,
               out float q[NQK], out float k[NQK], out float g, out float b) {
@@ -234,6 +345,17 @@ void gram_pmat(const uint sg) {
     const uint c_o  = (sg % CT) * TN;
     coopmat<float, SG, C, TN, MACC> x = coopmat<float, SG, C, TN, MACC>(0);
     [[unroll]] for (uint kk = 0; kk < D; kk += KT) {
+#ifdef GDN_SINGLE_BF16
+        coopmat<OPD, SG, C, KT, MUA> ah;
+        if (gram) {
+            coopMatLoad(ah, sh_kh, kk, LDP, ROW);
+        } else {
+            coopMatLoad(ah, sh_qh, kk, LDP, ROW);
+        }
+        coopmat<OPD, SG, KT, TN, MUB> bh;
+        coopMatLoad(bh, sh_kh, c_o * LDP + kk, LDP, COL);
+        PRODUCT_1X(x, ah, bh);
+#else
         coopmat<OPD, SG, C, KT, MUA> ah, al;
         if (gram) {
             coopMatLoad(ah, sh_kh, kk, LDP, ROW);
@@ -246,12 +368,38 @@ void gram_pmat(const uint sg) {
         coopMatLoad(bh, sh_kh, c_o * LDP + kk, LDP, COL);
         coopMatLoad(bl, sh_kl, c_o * LDP + kk, LDP, COL);
         PRODUCT(x, ah, al, bh, bl);
+#endif
     }
+#ifdef NO_MAINTENANCE1
+    const uint base_t = sg * 256u;
+    coopMatStore(x, sh_tmp, base_t, 16u, ROW);
+    SG_SHMEM_BARRIER();
+    [[unroll]] for (uint e = gl_SubgroupInvocationID; e < 256u; e += gl_SubgroupSize) {
+        const uint r = e >> 4;
+        const uint c = e & 15u;
+        const uint cc = c_o + c;
+        const float elem = sh_tmp[base_t + e];
+        if (gram) {
+            if (cc < r) {
+                sh_lower[r * C + cc] = floatBitsToUint(elem * exp(sh_prefix[r] - sh_prefix[cc]) * sh_beta[r]);
+            }
+        } else {
+            const float v = (cc <= r) ? (elem * exp(sh_prefix[r] - sh_prefix[cc])) : 0.0;
+#ifdef GDN_SINGLE_BF16
+            sh_ph[r * C + cc] = OPD(v);
+#else
+            split(v, sh_ph[r * C + cc], sh_pl[r * C + cc]);
+#endif
+        }
+    }
+    SG_SHMEM_BARRIER();
+#else
     if (gram) {
         coopMatPerElementEXT(x, x, StoreLower, c_o);
     } else {
         coopMatPerElementEXT(x, x, StorePmat, c_o);
     }
+#endif
 }
 
 // (I + L)^-1, forward substitution: subgroup per row, lane per column
@@ -266,7 +414,11 @@ void invert(const uint sg) {
             }
         }
         if (col < C) {
+#ifdef GDN_SINGLE_BF16
+            sh_ih[row * C + col] = OPD(x);
+#else
             split(x, sh_ih[row * C + col], sh_il[row * C + col]);
+#endif
         }
     }
 }
@@ -280,6 +432,66 @@ float carry_decay(const uint valid) {
 }
 
 #ifdef GDN_REPLAY
+#ifdef NO_MAINTENANCE1
+#if V <= 32
+#define REPLAY_MAX_RPT 8u
+#elif V <= 64
+#define REPLAY_MAX_RPT 16u
+#else
+#define REPLAY_MAX_RPT 32u
+#endif
+
+void replay_no_m1(out coopmat<float, SG, TM, TN, MACC> state[PER_WARP],
+                  uint state_base, uint seq_id, uint head_id, uint iq1, uint v0, uint n_rep) {
+    const uint sg  = gl_SubgroupID;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tpc = WGS / V; // threads per column (power of 2 <= gl_SubgroupSize)
+    const uint col = tid / tpc;
+    const uint rg  = tid % tpc;
+
+    float s_reg[REPLAY_MAX_RPT];
+    for (uint r = rg, m = 0u; r < D; r += tpc, ++m) {
+        s_reg[m] = data_state[state_base + (v0 + col) * D + r];
+    }
+
+    [[dont_unroll]] for (uint t = 0u; t < n_rep; ++t) {
+        uint k_off, v_off;
+        float decay, beta;
+        replay_inputs(seq_id, head_id, iq1, t, k_off, v_off, decay, beta);
+
+        float pdot = 0.0;
+        for (uint r = rg, m = 0u; r < D; r += tpc, ++m) {
+            s_reg[m] *= decay;
+            pdot += s_reg[m] * data_pk[k_off + r];
+        }
+        for (uint off = 1u; off < tpc; off <<= 1u) {
+            pdot += subgroupShuffleXor(pdot, off);
+        }
+        const float delta = beta * (data_pv[v_off + v0 + col] - pdot);
+        for (uint r = rg, m = 0u; r < D; r += tpc, ++m) {
+            s_reg[m] += data_pk[k_off + r] * delta;
+        }
+    }
+
+    // Stage updated state one 16x16 tile at a time through sh_tmp[0..255] into coopmat registers.
+    for (uint ti = 0u; ti < STATE_TILES; ++ti) {
+        const uint r0 = TILE_R(ti);
+        const uint c0 = TILE_C(ti);
+        if (col >= c0 && col < c0 + TN) {
+            for (uint r = rg, m = 0u; r < D; r += tpc, ++m) {
+                if (r >= r0 && r < r0 + TM) {
+                    sh_tmp[(col - c0) * TM + (r - r0)] = s_reg[m];
+                }
+            }
+        }
+        barrier();
+        if (sg == (ti % NSUB)) {
+            coopMatLoad(state[ti / NSUB], sh_tmp, 0u, TM, COL);
+        }
+        barrier();
+    }
+}
+#else
 float replay_product(const in uint32_t r, const in uint32_t c, const in float s, const in uint32_t k_off) {
     return s * data_pk[k_off + r];
 }
@@ -331,6 +543,7 @@ void replay(inout coopmat<float, SG, TM, TN, MACC> state[PER_WARP],
     }
 }
 #endif
+#endif
 
 void main() {
     const uint head_id = gl_WorkGroupID.z;
@@ -352,6 +565,17 @@ void main() {
 #endif
 
     coopmat<float, SG, TM, TN, MACC> state[PER_WARP];
+#if defined(GDN_REPLAY) && defined(NO_MAINTENANCE1)
+    const uint n_rep = replay_count(seq_id);
+    if (n_rep == 0u) {
+        [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
+            const uint ti = sg + j * NSUB;
+            coopMatLoad(state[j], data_state, state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti), D, COL);
+        }
+    } else {
+        replay_no_m1(state, state_base, seq_id, head_id, iq1, v0, n_rep);
+    }
+#else
     [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
         const uint ti = sg + j * NSUB;
         coopMatLoad(state[j], data_state, state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti), D, COL);
@@ -359,6 +583,7 @@ void main() {
 
 #ifdef GDN_REPLAY
     replay(state, seq_id, head_id, iq1, v0);
+#endif
 #endif
 
     float qreg[NQK], kreg[NQK], greg, breg;
@@ -380,8 +605,13 @@ void main() {
         [[unroll]] for (uint j = 0; j < NQK; j++) {
             const uint i = tid + j * WGS;
             const uint pi = (i / D) * LDP + (i % D);
+#ifdef GDN_SINGLE_BF16
+            sh_qh[pi] = OPD(qreg[j]);
+            sh_kh[pi] = OPD(kreg[j]);
+#else
             split(qreg[j], sh_qh[pi], sh_ql[pi]);
             split(kreg[j], sh_kh[pi], sh_kl[pi]);
+#endif
         }
 
         [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
@@ -395,6 +625,67 @@ void main() {
 
         // qs -> base_r and ks -> delta on sg2..2+VT-1
         coopmat<float, SG, C, TN, MACC> base_r = coopmat<float, SG, C, TN, MACC>(0);
+#ifdef NO_MAINTENANCE1
+        coopmat<float, SG, C, TN, MACC> qs_v = coopmat<float, SG, C, TN, MACC>(0);
+        coopmat<float, SG, C, TN, MACC> ks_v = coopmat<float, SG, C, TN, MACC>(0);
+        uint v_base_v = 0u;
+        uint c_o_v = 0u;
+        if (sg < 2 * CT) {
+            gram_pmat(sg);
+        } else if (sg - 2 * CT < VT) {
+            c_o_v = (sg - 2 * CT) * TN;
+            v_base_v = seq_id * p.sv3 + head_id * p.sv1 + v0 + c_o_v + t0 * p.sv2;
+            [[unroll]] for (uint kk = 0; kk < D; kk += KT) {
+#ifdef GDN_SINGLE_BF16
+                coopmat<OPD, SG, C, KT, MUA> qh, kh;
+                coopMatLoad(qh, sh_qh, kk, LDP, ROW);
+                coopMatLoad(kh, sh_kh, kk, LDP, ROW);
+                coopmat<OPD, SG, KT, TN, MUB> sbh;
+                LOAD_S_1X(sbh, c_o_v * LDP + kk);
+                PRODUCT_1X(qs_v, qh, sbh);
+                PRODUCT_1X(ks_v, kh, sbh);
+#else
+                coopmat<OPD, SG, C, KT, MUA> qh, ql, kh, kl;
+                coopMatLoad(qh, sh_qh, kk, LDP, ROW);
+                coopMatLoad(ql, sh_ql, kk, LDP, ROW);
+                coopMatLoad(kh, sh_kh, kk, LDP, ROW);
+                coopMatLoad(kl, sh_kl, kk, LDP, ROW);
+                coopmat<OPD, SG, KT, TN, MUB> sbh, sbl;
+                LOAD_S(sbh, sbl, c_o_v * LDP + kk);
+                PRODUCT(qs_v, qh, ql, sbh, sbl);
+                PRODUCT(ks_v, kh, kl, sbh, sbl);
+#endif
+            }
+        }
+        barrier();
+        if (sg >= 2 * CT && sg - 2 * CT < VT) {
+            const uint base_t = SH_TMP_SLOT_VSG * 256u;
+            coopMatStore(qs_v, sh_tmp, base_t, 16u, ROW);
+            SG_SHMEM_BARRIER();
+            [[unroll]] for (uint e = gl_SubgroupInvocationID; e < 256u; e += gl_SubgroupSize) {
+                const uint r = e >> 4;
+                sh_tmp[base_t + e] *= sh_ep[r];
+            }
+            SG_SHMEM_BARRIER();
+            coopMatLoad(base_r, sh_tmp, base_t, 16u, ROW);
+            SG_SHMEM_BARRIER();
+            coopMatStore(ks_v, sh_tmp, base_t, 16u, ROW);
+            SG_SHMEM_BARRIER();
+            [[unroll]] for (uint e = gl_SubgroupInvocationID; e < 256u; e += gl_SubgroupSize) {
+                const uint r = e >> 4;
+                const uint c = e & 15u;
+                const float vv = r < valid ? data_v[v_base_v + r * p.sv2 + c] : 0.0;
+                const float dv = sh_beta[r] * (vv - sh_ep[r] * sh_tmp[base_t + e]);
+                const uint idx = c_o_v + r * V + c;
+#ifdef GDN_SINGLE_BF16
+                sh_dh[idx] = OPD(dv);
+#else
+                split(dv, sh_dh[idx], sh_dl[idx]);
+#endif
+            }
+            SG_SHMEM_BARRIER();
+        }
+#else
         if (sg < 2 * CT) {
             gram_pmat(sg);
         } else if (sg - 2 * CT < VT) {
@@ -420,6 +711,7 @@ void main() {
             coopMatPerElementEXT(delta, ks, ComputeDeltaV, vmat);
             STORE_DELTA(delta, c_o);
         }
+#endif
         barrier();
 
         invert(sg);
@@ -429,6 +721,13 @@ void main() {
         if (sg < VT) {
             const uint c_o = sg * TN;
             coopmat<float, SG, C, TN, MACC> solved = coopmat<float, SG, C, TN, MACC>(0);
+#ifdef GDN_SINGLE_BF16
+            coopmat<OPD, SG, C, C, MUA> ih;
+            coopMatLoad(ih, sh_ih, 0, C, ROW);
+            coopmat<OPD, SG, C, TN, MUB> dh;
+            coopMatLoad(dh, sh_dh, c_o, V, ROW);
+            PRODUCT_1X(solved, ih, dh);
+#else
             coopmat<OPD, SG, C, C, MUA> ih, il;
             coopMatLoad(ih, sh_ih, 0, C, ROW);
             coopMatLoad(il, sh_il, 0, C, ROW);
@@ -436,6 +735,7 @@ void main() {
             coopMatLoad(dh, sh_dh, c_o, V, ROW);
             coopMatLoad(dl, sh_dl, c_o, V, ROW);
             PRODUCT(solved, ih, il, dh, dl);
+#endif
             STORE_SOLVED(solved, c_o);
         }
         barrier();
@@ -444,6 +744,13 @@ void main() {
         if (sg >= 2 * CT && sg - 2 * CT < VT) {
             const uint c_o = (sg - 2 * CT) * TN;
             coopmat<float, SG, C, TN, MACC> O = base_r;
+#ifdef GDN_SINGLE_BF16
+            coopmat<OPD, SG, C, C, MUA> ph;
+            coopMatLoad(ph, sh_ph, 0, C, ROW);
+            coopmat<OPD, SG, C, TN, MUB> svh;
+            coopMatLoad(svh, sh_soh, c_o, V, ROW);
+            PRODUCT_1X(O, ph, svh);
+#else
             coopmat<OPD, SG, C, C, MUA> ph, pl;
             coopMatLoad(ph, sh_ph, 0, C, ROW);
             coopMatLoad(pl, sh_pl, 0, C, ROW);
@@ -451,19 +758,46 @@ void main() {
             coopMatLoad(svh, sh_soh, c_o, V, ROW);
             coopMatLoad(svl, sh_sol, c_o, V, ROW);
             PRODUCT(O, ph, pl, svh, svl);
+#endif
             const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0 + c_o + t0 * (D * p.H);
+#ifdef NO_MAINTENANCE1
+            const uint base_t = SH_TMP_SLOT_VSG * 256u;
+            coopMatStore(O, sh_tmp, base_t, 16u, ROW);
+            SG_SHMEM_BARRIER();
+            [[unroll]] for (uint e = gl_SubgroupInvocationID; e < 256u; e += gl_SubgroupSize) {
+                const uint r = e >> 4;
+                const uint c = e & 15u;
+                if (r < valid) {
+                    data_dst[out_base + r * (D * p.H) + c] = sh_tmp[base_t + e];
+                }
+            }
+            SG_SHMEM_BARRIER();
+#else
             coopMatPerElementEXT(O, O, StoreOut, out_base, valid);
+#endif
         }
         // delta2 = solved * carry -> sh_dh/dl (all threads)
         for (uint i = tid; i < C * V; i += WGS) {
+#ifdef GDN_SINGLE_BF16
+            sh_dh[i] = OPD(float(sh_soh[i]) * sh_carry[i / V]);
+#else
             const float sv = float(sh_soh[i]) + float(sh_sol[i]);
             split(sv * sh_carry[i / V], sh_dh[i], sh_dl[i]);
+#endif
         }
         barrier();
 
         // state = cdecay*state + K^T @ delta2
         [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
             const uint ti = sg + j * NSUB;
+#ifdef GDN_SINGLE_BF16
+            coopmat<OPD, SG, TM, C, MUA> kth;
+            coopMatLoad(kth, sh_kh, TILE_R(ti), LDP, COL);
+            coopmat<OPD, SG, C, TN, MUB> dh;
+            coopMatLoad(dh, sh_dh, TILE_C(ti), V, ROW);
+            state[j] = state[j] * cdecay;
+            PRODUCT_1X(state[j], kth, dh);
+#else
             coopmat<OPD, SG, TM, C, MUA> kth, ktl;
             coopMatLoad(kth, sh_kh, TILE_R(ti), LDP, COL);
             coopMatLoad(ktl, sh_kl, TILE_R(ti), LDP, COL);
@@ -472,13 +806,19 @@ void main() {
             coopMatLoad(dl, sh_dl, TILE_C(ti), V, ROW);
             state[j] = state[j] * cdecay;
             PRODUCT(state[j], kth, ktl, dh, dl);
+#endif
         }
         // no end-of-chunk barrier: covered by the chunk-top barrier
     }
 
     [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
         const uint ti = sg + j * NSUB;
+#ifdef NO_MAINTENANCE1
+        coopMatStore(state[j], data_dst,
+                     p.s_off + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti), D, COL);
+#else
         coopMatPerElementEXT(state[j], state[j], StoreState,
                             p.s_off + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
+#endif
     }
 }

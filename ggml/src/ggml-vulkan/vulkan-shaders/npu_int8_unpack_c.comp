@@ -1,0 +1,55 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint M;
+    uint N_npu;
+    uint tm_core;
+    uint n_offset;
+    uint stride_d;
+} p;
+
+layout (binding = 0) readonly buffer C_SRC { int data_c[]; };
+layout (binding = 1) readonly buffer SCALE_A { float scale_a[]; };
+layout (binding = 2) readonly buffer SCALE_B { float scale_b[]; };
+layout (binding = 3) writeonly buffer DST { float data_dst[]; };
+
+shared float sh_c[64][17];
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * 16u;
+    const uint n0 = gl_WorkGroupID.y * 64u;
+    if (m0 >= p.M || n0 >= p.N_npu) {
+        return;
+    }
+
+    const uint tm   = m0 / p.tm_core;
+    const uint r0   = (m0 - tm * p.tm_core) >> 2u;
+    const uint tn   = gl_WorkGroupID.y;
+    const uint n_tn = p.N_npu >> 6u;
+    const uint tile_base = (tm * n_tn + tn) * (p.tm_core * 64u);
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint c   = tid >> 5u;        // 0..7
+    const uint ii  = (tid >> 3u) & 3u; // 0..3
+    const uint nn  = tid & 7u;         // 0..7
+    const uint dn  = c * 8u + nn;      // 0..63
+    const float sb = scale_b[n0 + dn];
+
+    const uint base_r = tile_base + r0 * 256u + tid;
+    [[unroll]] for (uint sr = 0u; sr < 4u; ++sr) {
+        const uint dm = sr * 4u + ii;
+        sh_c[dn][dm] = float(data_c[base_r + sr * 256u]) * scale_a[m0 + dm] * sb;
+    }
+    barrier();
+
+    const uint w_dm = tid & 15u; // 0..15 (64-byte coalesced writes)
+    const uint w_n0 = tid >> 4u; // 0..15
+    [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+        const uint wn = w * 16u + w_n0;
+        data_dst[(p.n_offset + n0 + wn) * p.stride_d + (m0 + w_dm)] = sh_c[wn][w_dm];
+    }
+}

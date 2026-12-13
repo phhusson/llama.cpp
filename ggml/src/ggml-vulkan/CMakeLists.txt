@@ -46,6 +46,10 @@ ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan-buffers.cpp
                          ggml-vulkan-comm.cpp
                          ggml-vulkan-debug.cpp
+                         ggml-vulkan-modmac.h
+                         ggml-vulkan-modmac.cpp
+                         ggml-vulkan-npu-int8.h
+                         ggml-vulkan-npu-int8.cpp
                         )
 
 # hide symbols, so dlclosed duplicate copies cannot interpose them
@@ -55,6 +59,24 @@ set_target_properties(ggml-vulkan PROPERTIES
 
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+if (GGML_AMDXDNA AND GGML_DMABUF AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(VK_XRT_INCLUDE_DIR xrt/xrt_device.h HINTS /opt/xilinx/xrt/include)
+    find_library(VK_XRT_COREUTIL_LIBRARY xrt_coreutil HINTS /opt/xilinx/xrt/lib)
+    if (VK_XRT_INCLUDE_DIR AND VK_XRT_COREUTIL_LIBRARY)
+        message(STATUS "Vulkan: enabling XDNA1 NPU INT8 co-execution (${VK_XRT_COREUTIL_LIBRARY})")
+        target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_NPU_INT8=1)
+        target_include_directories(ggml-vulkan SYSTEM PRIVATE ${VK_XRT_INCLUDE_DIR})
+        target_link_libraries(ggml-vulkan PRIVATE ${VK_XRT_COREUTIL_LIBRARY})
+        find_package(OpenMP)
+        if (OpenMP_CXX_FOUND)
+            target_link_libraries(ggml-vulkan PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+            set_source_files_properties(ggml-vulkan-npu-int8.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma")
+        endif()
+    endif()
+endif()
 
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)

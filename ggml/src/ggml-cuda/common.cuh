@@ -6,6 +6,10 @@
 
 #include <cassert>
 #include <cfloat>
+#if defined(GGML_USE_HIP) && defined(GGML_USE_DMABUF)
+#include "ggml-backend-impl.h"
+#include "ggml-dmabuf.h"
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -138,6 +142,20 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 // ---------------------------------------------------------------------------------------------------------
 
 #define MATRIX_ROW_PADDING 512 // last row of quant. matrices is a multiple of this to avoid out-of-bounds memory accesses
+
+static inline bool ggml_cuda_is_dmabuf(const ggml_tensor * tensor) {
+#if defined(GGML_USE_HIP) && defined(GGML_USE_DMABUF)
+    return tensor && tensor->buffer && strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(tensor->buffer)), GGML_DMABUF_NAME) == 0;
+#else
+    GGML_UNUSED(tensor);
+    return false;
+#endif
+}
+
+static inline bool ggml_cuda_unpadded_dmabuf(const ggml_tensor * tensor) {
+    // shared allocations do not include the extra padding used by quantized kernels
+    return ggml_cuda_is_dmabuf(tensor) && ggml_is_quantized(tensor->type) && tensor->ne[0] % MATRIX_ROW_PADDING != 0;
+}
 
 #define GGML_CUDA_MAX_STREAMS 8
 

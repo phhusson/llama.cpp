@@ -29,6 +29,8 @@ layout (binding = 1) readonly buffer K_PACKED_Q8_0 { block_q8_0_packed16 data[];
 layout (binding = 2) readonly buffer V_PACKED_Q8_0 { block_q8_0_packed16 data[]; } v_packed_q8_0;
 layout (binding = 1) readonly buffer K_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } k_packed_iq4_nl;
 layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } v_packed_iq4_nl;
+layout (binding = 1) readonly buffer K_PACKED_NVFP4  { block_nvfp4_packed16 data[]; }  k_packed_nvfp4;
+layout (binding = 2) readonly buffer V_PACKED_NVFP4  { block_nvfp4_packed16 data[]; }  v_packed_nvfp4;
 
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
@@ -115,6 +117,39 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
                             kvalues_iq4nl[q.z], kvalues_iq4nl[q.w]);                              \
 }
 
+// Register-resident E2M1 decode: all 8 positive 2x magnitudes {0,1,2,3,4,6,8,12} packed in 0xC8643210u.
+// Avoids const-array scratch spills / 16-way select chains on RDNA3.
+float fa_nvfp4_val(uint n) {
+    const float mag = float(bitfieldExtract(0xC8643210u, int((n & 7u) << 2), 4));
+    return uintBitsToFloat(floatBitsToUint(mag) | ((n & 8u) << 28));
+}
+
+// UE4M3 scale * 0.5f (matching ggml_ue4m3_to_fp32 and 2x E2M1 magnitudes above).
+float fa_ue4m3_half_to_fp32(uint u) {
+    if (u == 0u || u == 127u) {
+        return 0.0;
+    }
+    const uint e = (u >> 3) & 15u;
+    const uint m = u & 7u;
+    if (e == 0u) {
+        return float(m) * (1.0 / 1024.0);
+    }
+    return uintBitsToFloat(((e + 119u) << 23) | (m << 20));
+}
+
+#define FA_DEQUANT4_NVFP4(BUF) {                                                                  \
+    const uint sub   = iqs >> 4;                                                                  \
+    const uint shift = (iqs & 8u) >> 1;                                                           \
+    const uint qs_i  = (sub << 2) | ((iqs & 4u) >> 1);                                            \
+    const uint qsw   = uint(BUF.data[a_offset + ib].qs[qs_i])                                     \
+                     | (uint(BUF.data[a_offset + ib].qs[qs_i + 1u]) << 16);                       \
+    const uint d_u8  = (uint(BUF.data[a_offset + ib].d[sub >> 1]) >> ((sub & 1u) << 3)) & 0xFFu;  \
+    const FLOAT_TYPE d = FLOAT_TYPE(fa_ue4m3_half_to_fp32(d_u8));                                 \
+    const u8vec4 q = unpack8((qsw >> shift) & 0x0F0F0F0Fu);                                       \
+    return d * FLOAT_TYPEV4(fa_nvfp4_val(uint(q.x)), fa_nvfp4_val(uint(q.y)),                     \
+                            fa_nvfp4_val(uint(q.z)), fa_nvfp4_val(uint(q.w)));                    \
+}
+
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
 
@@ -128,6 +163,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(k_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(k_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(k_packed_iq4_nl)
+            case GGML_TYPE_NVFP4:  FA_DEQUANT4_NVFP4 (k_packed_nvfp4)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(k_packed_bf16)
         }
     } else {
@@ -139,6 +175,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(v_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(v_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(v_packed_iq4_nl)
+            case GGML_TYPE_NVFP4:  FA_DEQUANT4_NVFP4 (v_packed_nvfp4)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(v_packed_bf16)
         }
     }

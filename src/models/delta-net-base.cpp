@@ -176,18 +176,32 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
 
-    // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
-    // (built channels first, a transposed concat is much slower than a concat and a transpose)
-    ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
-
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
-    cb(conv_input, "conv_input", il);
-
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    const bool    keep  = rs_replay_keep(cparams, n_seq_tokens);
+    const int64_t n_dst = keep ? n_conv + n_seq_tokens : n_conv;
 
-    ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
-            (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
+    ggml_tensor * win        = ggml_get_rows(ctx0, hist, win_cols);
+    ggml_tensor * conv_input = nullptr;
+    ggml_tensor * tail       = nullptr;
+    if (!keep && n_seq_tokens >= n_conv) {
+        // Long prefill path: make the tiny n_conv window contiguous transposed [n_conv, channels, n_seqs]
+        // so ggml_concat(..., ggml_transpose(x), 0) hits Vulkan's tiled concat_transpose fast path
+        // (matching build_conv_state_at) and slice the last n_conv columns straight from x.
+        ggml_tensor * win_t = ggml_cont(ctx0, ggml_transpose(ctx0, win));
+        conv_input = ggml_concat(ctx0, win_t, ggml_transpose(ctx0, x), 0);
+        cb(conv_input, "conv_input", il);
+        tail = ggml_view_3d(ctx0, x, channels, n_conv, n_seqs, x->nb[1], x->nb[2],
+                (n_seq_tokens - n_conv)*x->nb[1]);
+    } else {
+        // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
+        ggml_tensor * cols = ggml_concat(ctx0, win, x, 1);
+
+        conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+        cb(conv_input, "conv_input", il);
+
+        tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
+                (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
+    }
     // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
     ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],

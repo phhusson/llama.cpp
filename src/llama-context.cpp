@@ -2438,8 +2438,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const int64_t n_vocab = vocab.n_tokens();
 
-    // when computing embeddings, all tokens are output
-    const bool output_all   = cparams.embeddings;
+    // when computing embeddings, all tokens are output (except masked nextn draft contexts that
+    // only request pre-LM-head embeddings for explicitly marked output tokens)
+    const bool output_all   = cparams.embeddings && !cparams.embeddings_nextn_masked;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
     const bool has_samplers = !sampling.samplers.empty();
@@ -2734,7 +2735,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         if (n_outputs) {
                             GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            const int64_t row_ne0 = t_embd->ne[0];
+                            if (row_ne0 == (int64_t) n_embd_out) {
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            } else {
+                                GGML_ASSERT(row_ne0 <= (int64_t) n_embd_out);
+                                for (int64_t r = 0; r < n_outputs; ++r) {
+                                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out + r*n_embd_out,
+                                            (size_t) r * t_embd->nb[1], (size_t) row_ne0 * sizeof(float));
+                                }
+                            }
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_MEAN:

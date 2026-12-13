@@ -244,7 +244,8 @@ void init_indices()
     // partitions the n_kv_max blocks.
     if (USE_SPARSE) {
         uint32_t qrow = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br);
-        kv_indices_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
+        uint32_t sp_nem1 = (GQA_TOK > 1) ? CEIL_DIV(p.nem1, GQA_TOK) : p.nem1;
+        kv_indices_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * sp_nem1 + qrow) * p.split_kv;
 
         uint32_t total_blocks = CEIL_DIV(p.split_kv, Bc);
         uint32_t per_blocks   = CEIL_DIV(total_blocks, p.k_num);

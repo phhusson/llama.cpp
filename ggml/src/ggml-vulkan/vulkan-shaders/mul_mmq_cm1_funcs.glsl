@@ -4,7 +4,42 @@
 //   block_a_load()           — load from global memory into a block_a_prefetch
 //   block_a_to_shmem()       — unpack and write to shared memory
 
-#if defined(DATA_A_Q4_0)
+#if defined(DATA_A_Q2_0)
+
+struct block_a_prefetch {
+    uint32_t qs;
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_q2 = ib >> 1u;
+    const uint qs_idx = (ib & 1u) * 4u + loadr;
+    blk.qs = uint32_t(data_a_packed16[ib_q2].qs[qs_idx]);
+    blk.d = data_a_packed16[ib_q2].d;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    uint32_t b0 = blk.qs & 0xffu;
+    b0 = (b0 | (b0 << 12u)) & 0x000f000fu;
+    b0 = (b0 | (b0 << 6u)) & 0x03030303u;
+    b0 = ((b0 | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+
+    uint32_t b1 = (blk.qs >> 8u) & 0xffu;
+    b1 = (b1 | (b1 << 12u)) & 0x000f000fu;
+    b1 = (b1 | (b1 << 6u)) & 0x03030303u;
+    b1 = ((b1 | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = b0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = b1;
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? float(blk.d) : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_Q4_0)
 
 struct block_a_prefetch {
     uint32_t qs;
@@ -209,6 +244,82 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_IQ3_S)
+
+struct block_a_prefetch {
+    uint32_t qs;
+    uint32_t qh;
+    uint32_t signs;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.qs    = uint(data_a_packed16[ib_k].qs[ib32 * 4 + loadr]);
+    blk.qh    = uint(data_a_packed16[ib_k].qh[ib32 / 2]) >> ((ib32 & 1) * 8 + 2 * loadr);
+    blk.signs = uint(data_a_packed16[ib_k].signs[ib32 * 2 + loadr / 2]) >> ((loadr & 1) * 8);
+    blk.d = 0.0;
+    if (loadr == 0) {
+        const uint scale = (uint(data_a_packed16[ib_k].scales[ib32 / 4]) >> ((ib32 & 3) * 4)) & 0xF;
+        blk.d = float(data_a_packed16[ib_k].d) * float(1 + 2 * scale);
+    }
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const ivec4 vals0 = ivec4(unpack8(iq3s_grid[( blk.qs       & 0xFFu) | ((blk.qh & 1u) << 8)]));
+    const ivec4 vals1 = ivec4(unpack8(iq3s_grid[((blk.qs >> 8) & 0xFFu) | ((blk.qh & 2u) << 7)]));
+    const ivec4 m0 = -(ivec4(blk.signs,      blk.signs >> 1, blk.signs >> 2, blk.signs >> 3) & 1);
+    const ivec4 m1 = -(ivec4(blk.signs >> 4, blk.signs >> 5, blk.signs >> 6, blk.signs >> 7) & 1);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr    ] = pack32(i8vec4((vals0 ^ m0) - m0));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr + 1] = pack32(i8vec4((vals1 ^ m1) - m1));
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_IQ3_XXS)
+
+struct block_a_prefetch {
+    uint32_t qs;
+    uint32_t signs;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.qs = uint(data_a_packed16[ib_k].qs[ib32 * 4 + loadr]);
+    const uint scales_and_signs = pack32(u16vec2(
+        data_a_packed16[ib_k].qs[32 + 2 * ib32],
+        data_a_packed16[ib_k].qs[32 + 2 * ib32 + 1]
+    ));
+    const uint sign7 = bitfieldExtract(scales_and_signs, int(7 * loadr), 7);
+    blk.signs = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
+    blk.d = 0.0;
+    if (loadr == 0) {
+        blk.d = float(data_a_packed16[ib_k].d) * 0.5f * (0.5f + float(scales_and_signs >> 28));
+    }
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const ivec4 vals0 = ivec4(unpack8(iq3xxs_grid[ blk.qs       & 0xFFu]));
+    const ivec4 vals1 = ivec4(unpack8(iq3xxs_grid[(blk.qs >> 8) & 0xFFu]));
+    const ivec4 m0 = -(ivec4(blk.signs,      blk.signs >> 1, blk.signs >> 2, blk.signs >> 3) & 1);
+    const ivec4 m1 = -(ivec4(blk.signs >> 4, blk.signs >> 5, blk.signs >> 6, blk.signs >> 7) & 1);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr    ] = pack32(i8vec4((vals0 ^ m0) - m0));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr + 1] = pack32(i8vec4((vals1 ^ m1) - m1));
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+
 #elif defined(DATA_A_MXFP4)
 
 struct block_a_prefetch {
@@ -296,8 +407,6 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 struct block_a_prefetch {
     uint32_t qs0;
     uint32_t qs1;
-    uint32_t qh0;
-    uint32_t qh1;
     uint ib;
 };
 
@@ -309,15 +418,18 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
 
     uint32_t raw0 = data_a_packed32[ib_k].qs[qs_base + loadr * 2];
     uint32_t raw1 = data_a_packed32[ib_k].qs[qs_base + loadr * 2 + 1];
+    uint32_t qs0, qs1;
     if ((sub & 1u) != 0u) {
-        blk.qs0 = (raw0 >> 4) & 0x0F0F0F0F;
-        blk.qs1 = (raw1 >> 4) & 0x0F0F0F0F;
+        qs0 = (raw0 >> 4) & 0x0F0F0F0F;
+        qs1 = (raw1 >> 4) & 0x0F0F0F0F;
     } else {
-        blk.qs0 = raw0 & 0x0F0F0F0F;
-        blk.qs1 = raw1 & 0x0F0F0F0F;
+        qs0 = raw0 & 0x0F0F0F0F;
+        qs1 = raw1 & 0x0F0F0F0F;
     }
-    blk.qh0 = ((data_a_packed32[ib_k].qh[loadr * 2    ] >> sub) & 0x01010101) << 4;
-    blk.qh1 = ((data_a_packed32[ib_k].qh[loadr * 2 + 1] >> sub) & 0x01010101) << 4;
+    const uint32_t qh0 = ((data_a_packed32[ib_k].qh[loadr * 2    ] >> sub) & 0x01010101) << 4;
+    const uint32_t qh1 = ((data_a_packed32[ib_k].qh[loadr * 2 + 1] >> sub) & 0x01010101) << 4;
+    blk.qs0 = qs0 | qh0;
+    blk.qs1 = qs1 | qh1;
     blk.ib = ib;
 
     return blk;
@@ -325,10 +437,8 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
 
 void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
     // Store raw unsigned 5-bit values (qs nibble | qh bit); no -16 recentering needed.
-    uint32_t v0 = blk.qs0 | blk.qh0;
-    uint32_t v1 = blk.qs1 | blk.qh1;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = v0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = v1;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = blk.qs0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = blk.qs1;
 
     if (loadr == 0) {
         const uint ib_k = blk.ib / 8;
@@ -504,6 +614,81 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_D4_INT8)
+
+struct block_a_prefetch {
+    uint32_t sh16;
+    uint32_t signs;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.sh16  = uint(data_a_packed16[ib_k].shapes[ib32 * 4 + loadr]);
+    blk.signs = uint(data_a[ib_k].signs[ib32 * 4 + loadr]);
+    blk.d = 0.0;
+    if (loadr == 0) {
+        blk.d = data_a[ib_k].d;
+    }
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const ivec4 vals0 = ivec4(unpack8(d4_grid_lds[ blk.sh16       & 0xFFu]));
+    const ivec4 vals1 = ivec4(unpack8(d4_grid_lds[(blk.sh16 >> 8) & 0xFFu]));
+    const ivec4 m0 = -(ivec4(blk.signs,      blk.signs >> 1, blk.signs >> 2, blk.signs >> 3) & 1);
+    const ivec4 m1 = -(ivec4(blk.signs >> 4, blk.signs >> 5, blk.signs >> 6, blk.signs >> 7) & 1);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr    ] = pack32(i8vec4((vals0 ^ m0) - m0));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr + 1] = pack32(i8vec4((vals1 ^ m1) - m1));
+
+#if defined(DATA_B_Q8_128)
+    if (loadr == 0 && ks == 0) {
+        buf_a_d[buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+#else
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+#endif
+}
+
+#elif defined(DATA_A_E8_INT8)
+
+struct block_a_prefetch {
+    uint32_t sh;
+    uint32_t signs;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.sh    = uint(data_a[ib_k].shapes[ib32 * 4 + loadr]);
+    blk.signs = uint(data_a[ib_k].signs[ib32 * 4 + loadr]);
+    blk.d = 0.0;
+    if (loadr == 0) {
+        blk.d = data_a[ib_k].d;
+    }
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uvec2 g8    = e8_grid_lds[blk.sh];
+    const ivec4 vals0 = ivec4(unpack8(g8.x));
+    const ivec4 vals1 = ivec4(unpack8(g8.y));
+    const ivec4 m0 = -(ivec4(blk.signs,      blk.signs >> 1, blk.signs >> 2, blk.signs >> 3) & 1);
+    const ivec4 m1 = -(ivec4(blk.signs >> 4, blk.signs >> 5, blk.signs >> 6, blk.signs >> 7) & 1);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr    ] = pack32(i8vec4((vals0 ^ m0) - m0));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr + 1] = pack32(i8vec4((vals1 ^ m1) - m1));
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+
 #endif
 
 // ===== B-side: load and store =====
@@ -529,31 +714,43 @@ block_b_prefetch block_b_load(uint ib_outer, uint ib_inner, uint loadr) {
 void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
     const ivec4 v = in_bounds ? blk.qs : ivec4(0);
     buf_b_qs[(buf_ib * QPITCH + ks * (BK / 4)) / 4 + loadr] = uvec4(v);
+#if defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+    if (loadr == 0 && ks == 0) {
+        buf_b_d[buf_ib] = in_bounds ? float(blk.d) : 0.0f;
+    }
+#else
     if (loadr == 0) {
         buf_b_d[ks * BN + buf_ib] = in_bounds ? float(blk.d) : 0.0f;
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
         buf_b_s[ks * BN + buf_ib] = in_bounds ? float(blk.s) : 0.0f;
 #endif
     }
+#endif
 }
 
 // ===== Framework macros =====
 
 #ifdef MUL_MAT_ID
-#define B_IB_CALC                                                                               \
-            const u16vec2 row_idx = row_ids[buf_ib];                                            \
-            const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK                        \
-                          + (row_idx.x % p.ne11) * p.stride_b / BK;
+#define B_IB_CALC const uint ib = pos_b_ib + b_ib_base[li];
+#define A_ROW_OK(buf_ib) (ir * BM + (buf_ib) < p.M)
+#define B_COL_OK(buf_ib) ((buf_ib) < _ne1)
+#define B_LOAD_OK(buf_ib) ((buf_ib) < _ne1)
+#define A_IB_OFFSET(buf_ib) ((A_ROW_OK(buf_ib) ? (buf_ib) : 0u) * p.stride_a / BK)
 #else
 #define B_IB_CALC                                                                               \
-            const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
+            const uint b_col_clamped = (ic * BN + buf_ib < p.N) ? buf_ib : 0u;                  \
+            const uint ib = pos_b_ib + b_col_clamped * p.stride_b / BK;
+#define A_ROW_OK(buf_ib) (ir * BM + (buf_ib) < p.M)
+#define B_COL_OK(buf_ib) (ic * BN + (buf_ib) < p.N)
+#define B_LOAD_OK(buf_ib) ((buf_ib) < BN)
+#define A_IB_OFFSET(buf_ib) ((A_ROW_OK(buf_ib) ? (buf_ib) : 0u) * p.stride_a / BK)
 #endif
 
 #define PREFETCH_BLOCK(blk)                                                                     \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
-            const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
+            const uint ib = pos_a_ib + A_IB_OFFSET(buf_ib);                                     \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 /* a k step past end_k re-reads an in-bounds block; its scale is zeroed below */ \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
@@ -563,7 +760,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }                                                                                           \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
-        if (buf_ib < BN) {                                                                      \
+        if (B_LOAD_OK(buf_ib)) {                                                                \
             B_IB_CALC                                                                           \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
@@ -576,8 +773,9 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
+            const bool a_ok = A_ROW_OK(buf_ib);                                                 \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = a_ok && ((blk) + ks * BK < end_k);                       \
                 block_a_to_shmem(pre_a[li * BK_STEP + ks], buf_ib, ks, loadr_a, in_bounds);     \
             }                                                                                   \
         }                                                                                       \
@@ -585,8 +783,9 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
+            const bool b_ok = B_COL_OK(buf_ib);                                                 \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = b_ok && ((blk) + ks * BK < end_k);                       \
                 block_b_to_shmem(pre_b[li * BK_STEP + ks], buf_ib, ks, loadr_b, in_bounds);     \
             }                                                                                   \
         }                                                                                       \

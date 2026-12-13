@@ -1143,4 +1143,44 @@ float ue4m3_to_fp32(uint8_t x) {
 
 #endif
 
+// D4_INT8 (100 bytes / 256 weights = 3.125 bpw) & E8_INT8 (68 bytes / 256 weights = 2.125 bpw)
+#define QUANT_K_D4_INT8 256
+#define QUANT_R_D4_INT8 1
+
+struct block_d4_int8 {
+    float   d;
+    uint8_t shapes[64];
+    uint8_t signs[32];
+};
+
+struct block_d4_int8_packed16 {
+    float    d;
+    uint16_t shapes[32];
+    uint16_t signs[16];
+};
+
+#if defined(DATA_A_D4_INT8)
+#define QUANT_K QUANT_K_D4_INT8
+#define QUANT_R QUANT_R_D4_INT8
+#define QUANT_AUXF 1
+#define A_TYPE block_d4_int8
+#define A_TYPE_PACKED16 block_d4_int8_packed16
+#endif
+
+#define QUANT_K_E8_INT8 256
+#define QUANT_R_E8_INT8 1
+
+struct block_e8_int8 {
+    float   d;
+    uint8_t shapes[32];
+    uint8_t signs[32];
+};
+
+#if defined(DATA_A_E8_INT8)
+#define QUANT_K QUANT_K_E8_INT8
+#define QUANT_R QUANT_R_E8_INT8
+#define QUANT_AUXF 1
+#define A_TYPE block_e8_int8
+#endif
+
 #endif // !defined(GGML_TYPES_COMP)

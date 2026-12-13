@@ -38,6 +38,7 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+layout (binding = 5) readonly buffer Scale {float data_scale[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -60,6 +61,9 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_nb1;
+    uint scale_nb2;
+    uint has_scale;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -297,12 +301,13 @@ void main() {
                 if (row_i >= _ne1) break;
 
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
+                const float row_scale = (p.has_scale != 0u) ? data_scale[row_idx.x * p.scale_nb1 + row_idx.y * p.scale_nb2] : 1.0;
 #endif // MUL_MAT_ID
                 [[unroll]] for (uint cr = 0; cr < TM; cr++) {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * TM + wsir * TM + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = D_TYPE(sums[sums_idx].x * row_scale);
                     }
 #else
                     if (dr_warp + cr < p.M && dc_warp + cc < p.N) {

@@ -1,0 +1,138 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef FUSED_Q8_1
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+#ifdef FUSED_Q8_1
+#include "types.glsl"
+#endif
+
+// Fused HC_POST_GATE (no comb, hc=4, n_embd=2048) + grouped RMS_NORM + MUL(w_norm)
+// [+ optional Q8_1_x4 pre-quantization into prealloc_y].
+//
+// 1 workgroup (256 threads = 8 wave32 subgroups) per token:
+//   Pass 1: reads x[2048, it] & residual[2048, 4, it], computes res = fma(x, post[c], r),
+//           writes res_hc[2048, 4, it], keeps res in registers (32 VGPRs), accumulates sum_sq[4].
+//   Reduce: 8-subgroup LDS reduction of sum_sq[4] -> rms_scale[4].
+//   Pass 2: computes y = res * rms_scale[c] * w_norm[2048, c] with ZERO DRAM re-read of res_hc,
+//           writes xn[2048, 4, it] and (if FUSED_Q8_1) block_q8_1_x4 into prealloc_y.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint  n_tokens;
+    uint  nbp0;
+    uint  nbp1;
+    uint  p_offset;
+    float gate_scale_out;
+    float eps;
+    uint  q8_g128;
+};
+
+layout(binding = 0, std430) readonly  buffer X  { vec4  data_x[]; };
+layout(binding = 1, std430) readonly  buffer R  { vec4  data_r[]; };
+layout(binding = 2, std430) readonly  buffer P  { float data_p[]; };
+layout(binding = 3, std430) readonly  buffer W  { vec4  data_w[]; };
+layout(binding = 4, std430) writeonly buffer D  { vec4  data_d[]; };
+layout(binding = 5, std430) writeonly buffer Y  { vec4  data_y[]; };
+layout(binding = 5, std430) writeonly buffer Y16 { uvec2 data_y16[]; };
+#ifdef FUSED_Q8_1
+layout(binding = 6, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+#endif
+
+shared float post_s[4];
+shared float sh_sum[4][8];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.x;
+    if (it >= n_tokens) {
+        return;
+    }
+
+    if (tid < 4u) {
+        const float p = data_p[p_offset + tid * nbp0 + it * nbp1];
+        post_s[tid] = (1.0f / (1.0f + exp(-p))) * gate_scale_out;
+    }
+    barrier();
+
+    vec4 reg[2][4];
+    float sum_sq[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+
+    const uint x_base = it * 512u;
+    const uint r_base = it * 2048u;
+
+    [[unroll]]
+    for (uint k = 0u; k < 2u; ++k) {
+        const uint vidx = k * 256u + tid;
+        const vec4 xv = data_x[x_base + vidx];
+        [[unroll]]
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint idx = r_base + c * 512u + vidx;
+            const vec4 rv = data_r[idx];
+            const vec4 res = fma(xv, vec4(post_s[c]), rv);
+            reg[k][c] = res;
+            data_d[idx] = res;
+            sum_sq[c] += dot(res, res);
+        }
+    }
+
+    [[unroll]]
+    for (uint c = 0u; c < 4u; ++c) {
+        const float sg_sum = subgroupAdd(sum_sq[c]);
+        if (gl_SubgroupInvocationID == 0u) {
+            sh_sum[c][gl_SubgroupID] = sg_sum;
+        }
+    }
+    barrier();
+
+    float rms_scale[4];
+    [[unroll]]
+    for (uint c = 0u; c < 4u; ++c) {
+        const float tot = (sh_sum[c][0] + sh_sum[c][1] + sh_sum[c][2] + sh_sum[c][3])
+                        + (sh_sum[c][4] + sh_sum[c][5] + sh_sum[c][6] + sh_sum[c][7]);
+        rms_scale[c] = inversesqrt(tot * (1.0f / 2048.0f) + eps);
+    }
+
+    [[unroll]]
+    for (uint k = 0u; k < 2u; ++k) {
+        const uint vidx = k * 256u + tid;
+#ifdef FUSED_Q8_1
+        const uint ib32 = vidx >> 3;
+        const uint iqs  = tid & 7u;
+        const uint ibx4_stream_off = ib32 >> 2;
+        const uint ibx4_inner = ib32 & 3u;
+#endif
+        [[unroll]]
+        for (uint c = 0u; c < 4u; ++c) {
+            const vec4 wv = data_w[c * 512u + vidx];
+            const vec4 y = reg[k][c] * (rms_scale[c] * wv);
+            if ((q8_g128 & 2u) != 0u) {
+                data_y16[r_base + c * 512u + vidx] = uvec2(packHalf2x16(y.xy), packHalf2x16(y.zw));
+            } else {
+                data_y[r_base + c * 512u + vidx] = y;
+            }
+#ifdef FUSED_Q8_1
+            const vec4 abs_y = abs(y);
+            const float thread_max = max(max(abs_y.x, abs_y.y), max(abs_y.z, abs_y.w));
+            const float amax = ((q8_g128 & 1u) != 0u) ? subgroupMax(thread_max) : subgroupClusteredMax(thread_max, 8);
+            const float d = amax / 127.0f;
+            const float d_inv = d != 0.0f ? 1.0f / d : 0.0f;
+            const vec4 qvals = round(y * d_inv);
+            const uint ibx4_outer = it * 64u + c * 16u + ibx4_stream_off;
+            data_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(qvals));
+            const float thread_sum = qvals.x + qvals.y + qvals.z + qvals.w;
+            const float qsum = subgroupClusteredAdd(thread_sum, 8);
+            if (iqs == 0u) {
+                data_q8[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, qsum * d));
+            }
+#endif
+        }
+    }
+}

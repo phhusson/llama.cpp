@@ -9,7 +9,14 @@
 #include <fcntl.h>
 #include <linux/dma-heap.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#ifndef MPOL_DEFAULT
+#define MPOL_DEFAULT 0
+#endif
+#ifndef MPOL_BIND
+#define MPOL_BIND 2
+#endif
 
 #ifdef GGML_DMABUF_NVIDIA
 #include <drm/drm.h>
@@ -132,12 +139,24 @@ static int allocate_dmabuf_amdgpu(size_t size) {
         return -1;
     }
 
+    const char * numa_env = getenv("GGML_DMABUF_NUMA_NODE");
+    if (!numa_env || !*numa_env) numa_env = getenv("GGML_VK_NUMA_NODE");
+    const int numa_node = (numa_env && *numa_env) ? atoi(numa_env) : -1;
+    bool numa_bound = false;
+    if (numa_node >= 0 && numa_node < 64) {
+        unsigned long mask = 1UL << numa_node;
+        numa_bound = (syscall(SYS_set_mempolicy, MPOL_BIND, &mask, sizeof(mask) * 8) == 0);
+    }
     union drm_amdgpu_gem_create params = {};
     params.in.bo_size = size;
     params.in.alignment = ggml_dmabuf_page_align(1);
     params.in.domains = AMDGPU_GEM_DOMAIN_GTT;
     params.in.domain_flags = AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
-    if (ioctl(drm_fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &params) < 0) {
+    const int gem_rc = ioctl(drm_fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &params);
+    if (numa_bound) {
+        syscall(SYS_set_mempolicy, MPOL_DEFAULT, nullptr, 0);
+    }
+    if (gem_rc < 0) {
         GGML_LOG_ERROR("%s: DRM_IOCTL_AMDGPU_GEM_CREATE failed: %s\n", __func__, strerror(errno));
         close(drm_fd);
         return -1;
@@ -156,13 +175,20 @@ static int allocate_dmabuf_amdgpu(size_t size) {
 }
 #endif
 
-int ggml_backend_dmabuf_alloc(size_t size) {
+int ggml_backend_dmabuf_alloc(size_t size, bool & manual_cache_sync) {
+#if defined(__x86_64__) || defined(__i386__)
+    // The x86 DMA API treats devices as coherent, but the NPU is not.
+    manual_cache_sync = true;
+#else
+    manual_cache_sync = false;
+#endif
     const char * heap = getenv("GGML_DMABUF_HEAP");
     if (heap == nullptr) {
         heap = "system";
     }
     if (strcmp(heap, "amdgpu") == 0) {
 #ifdef GGML_DMABUF_AMDGPU
+        manual_cache_sync = true;
         return allocate_dmabuf_amdgpu(size);
 #else
         GGML_LOG_ERROR("%s: this build has no AMDGPU dma-buf allocator\n", __func__);
@@ -170,6 +196,7 @@ int ggml_backend_dmabuf_alloc(size_t size) {
 #endif
     }
     if (strcmp(heap, "nvidia") == 0) {
+        manual_cache_sync = false;
 #ifdef GGML_DMABUF_NVIDIA
         return allocate_dmabuf_nvidia(size);
 #else

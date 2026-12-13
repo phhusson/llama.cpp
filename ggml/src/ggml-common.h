@@ -181,6 +181,23 @@ typedef sycl::half2 ggml_half2;
 #endif // _MSC_VER
 
 #define QK1_0 128
+
+// Spherical INT8 VQ formats (4-byte aligned, RDNA3 dot4 / WMMA native)
+#define QK_D4_INT8 256
+typedef struct {
+    float   d;           // per-256-weight scale
+    uint8_t shapes[64];  // 64 x 4D shape indices into d4_int8_grid[256][4]
+    uint8_t signs[32];   // 256 sign bits (1 = negate)
+} block_d4_int8;
+static_assert(sizeof(block_d4_int8) == 100, "wrong d4_int8 block size/padding");
+
+#define QK_E8_INT8 256
+typedef struct {
+    float   d;           // per-256-weight scale
+    uint8_t shapes[32];  // 32 x 8D shape indices into e8_int8_grid[256][8]
+    uint8_t signs[32];   // 256 sign bits (1 = negate)
+} block_e8_int8;
+static_assert(sizeof(block_e8_int8) == 68, "wrong e8_int8 block size/padding");
 typedef struct {
     ggml_half d;           // delta
     uint8_t qs[QK1_0 / 8]; // bits / quants

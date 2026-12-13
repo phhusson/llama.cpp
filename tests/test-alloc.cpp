@@ -18,6 +18,8 @@ uint8_t * const alloc_base = (uint8_t *) 16;
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
+    int input_copies = 0;
+    int graph_calls = 0;
 
     ggml_backend_buffer_i              buffer_interface;
     ggml_backend_reg                   reg;
@@ -1373,6 +1375,56 @@ static void test_sched_shared_extra_buffer_sizes() {
     }
 }
 
+static void test_sched_input_staging(bool parallel) {
+    dummy_backend source = dummy_backend_init(SIZE_MAX);
+    dummy_backend target = dummy_backend_init(SIZE_MAX);
+    target.context->buffer_interface.set_tensor = [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void *, size_t, size_t size) {
+        auto * state = static_cast<dummy_backend_context *>(buffer->context);
+        if (strstr(tensor->name, "external_")) {
+            GGML_ASSERT(size > 0 && state->graph_calls == 0);
+            ++state->input_copies;
+        }
+    };
+    source.context->backend.iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) { return GGML_STATUS_SUCCESS; };
+    target.context->backend.iface.graph_compute = [](ggml_backend_t backend, ggml_cgraph *) {
+        auto * state = static_cast<dummy_backend_context *>(backend->context);
+        GGML_ASSERT(state->input_copies == 2);
+        ++state->graph_calls;
+        return GGML_STATUS_SUCCESS;
+    };
+    ggml_backend_t backends[] = { &target.context->backend, &source.context->backend };
+    ggml_backend_buffer_type_t bufts[] = { &target.buffer_type, &source.buffer_type };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 32, parallel, false));
+    auto [ctx, graph, ctx_ptr] = make_context();
+    auto * early = make_input_1d(ctx, 4);
+    auto * late = make_input_1d(ctx, 4);
+    auto * empty = make_input_1d(ctx, 0);
+    ggml_set_name(early, "external_early");
+    ggml_set_name(late, "external_late");
+    ggml_set_name(empty, "external_empty");
+    auto * first = ggml_scale(ctx, early, 2.0f);
+    auto * intermediate = ggml_scale(ctx, first, 3.0f);
+    auto * result = ggml_add(ctx, intermediate, late);
+    auto * empty_result = ggml_scale(ctx, empty, 2.0f);
+    ggml_set_output(result);
+    ggml_build_forward_expand(graph, result);
+    ggml_build_forward_expand(graph, empty_result);
+    ggml_backend_sched_set_tensor_backend(sched.get(), first, backends[0]);
+    ggml_backend_sched_set_tensor_backend(sched.get(), intermediate, backends[1]);
+    ggml_backend_sched_set_tensor_backend(sched.get(), result, backends[0]);
+    ggml_backend_sched_set_tensor_backend(sched.get(), empty_result, backends[0]);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    auto * late_copy = result->src[1];
+    GGML_ASSERT(late_copy != late && late_copy->flags & GGML_TENSOR_FLAG_INPUT);
+    GGML_ASSERT(late_copy->buffer != first->buffer || late_copy->data != first->data);
+    for (int i = 0; i < 2; ++i) {
+        target.context->input_copies = 0;
+        target.context->graph_calls = 0;
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(target.context->graph_calls == 2);
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1568,6 +1620,8 @@ int main() {
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
 
+    run("test_sched_input_staging", []() { test_sched_input_staging(false); });
+    run("test_sched_input_staging_parallel", []() { test_sched_input_staging(true); });
     run("test_sched_shared_buffer", []() { test_sched_shared_buffer(true, false, false); });
     run("test_sched_shared_buffer_parallel", []() { test_sched_shared_buffer(true, false, true); });
     run("test_sched_shared_buffer_unsupported_producer", []() { test_sched_shared_buffer(false, false, false); });

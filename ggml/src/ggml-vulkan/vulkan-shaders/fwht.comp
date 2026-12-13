@@ -5,6 +5,12 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #endif
+#ifdef FWHT_Q8_1_X4
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_16bit_storage : require
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
@@ -19,10 +25,37 @@ layout(push_constant) uniform parameter
     uint src_offset;
     uint dst_offset;
     float scale;
+#ifdef FWHT_SIGN
+    uint sign_offset;
+    uint sign_mask;
+    uint flags;
+    uint src_b_offset;
+    uint f32_row_start;
+    uint q8_row_end;
+    uint b_tok_stride;
+    uint b_tok_shift;
+#endif
 };
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
 layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+#ifdef FWHT_SIGN
+layout(binding = 2, std430) readonly buffer S { float data_s[]; };
+#endif
+#ifdef FWHT_BIN
+layout(binding = 3, std430) readonly buffer B { A_TYPE data_b[]; };
+#endif
+#ifdef FWHT_Q8_1_X4
+struct block_q8_1_x4 {
+    f16vec2 ds[4];
+    int32_t qs[32];
+};
+#ifdef FWHT_BIN
+layout(binding = 4, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+#else
+layout(binding = 3, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+#endif
+#endif
 
 const uint EL_W = N / BLOCK_SIZE;
 
@@ -53,10 +86,29 @@ void main() {
 #endif
 
         float reg[EL_W];
+#ifdef FWHT_BIN
+        const uint b_row_base = src_b_offset + (row >> b_tok_shift) * b_tok_stride;
+#endif
 
         [[unroll]]
         for (uint i = 0; i < EL_W; ++i) {
-            reg[i] = row < n_rows ? float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) * scale : 0.0;
+            const uint elem_idx = row_offset + i * BLOCK_SIZE + tid;
+#ifdef FWHT_BIN
+            if (row < n_rows) {
+                const uint sign_idx = elem_idx & sign_mask;
+                const float a_val = float(data_a[src_offset + elem_idx]);
+                const float b_val = float(data_b[b_row_base + sign_idx]);
+                const float denom = 1.0f + exp(-b_val);
+                const float bin_v = ((flags & 8u) == 0u) ? ((b_val / denom) * a_val) : (a_val / denom);
+                reg[i] = bin_v * (data_s[sign_offset + sign_idx] * scale);
+            } else {
+                reg[i] = 0.0;
+            }
+#elif defined(FWHT_SIGN)
+            reg[i] = row < n_rows ? float(data_a[src_offset + elem_idx]) * (data_s[sign_offset + (elem_idx & sign_mask)] * scale) : 0.0;
+#else
+            reg[i] = row < n_rows ? float(data_a[src_offset + elem_idx]) * scale : 0.0;
+#endif
         }
 
 #ifdef FWHT_SHMEM
@@ -105,10 +157,85 @@ void main() {
 #ifdef FWHT_SHMEM
         if (row < n_rows) {
 #endif
+#ifdef FWHT_Q8_1_X4
+            // BLOCK_SIZE == 32, N == 256, EL_W == 8: each i in [0..7] is one 32-element Q8_1 block.
+            // flags bit 0: write F32 dst (for row >= f32_row_start);
+            // bit 1: use 128-element shared scale (Q8_128);
+            // bit 2: skip_qsum (symmetric quant consumer ignores ds.y);
+            // bit 3: bin_op (0 = swiglu(b)*a, 1 = sigmoid(b)*a).
+            const uint base_lane = tid & ~3u;
+            const uint ib_base = row_offset >> 5;
+            if ((flags & 1u) != 0u && row >= f32_row_start) {
+                [[unroll]]
+                for (uint i = 0; i < EL_W; ++i) {
+                    data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
+                }
+            }
+            if (row < q8_row_end) {
+                const bool use_g128  = (flags & 2u) != 0u;
+                const bool skip_qsum = (flags & 4u) != 0u;
+                float d_g0 = 0.0f, d_inv_g0 = 0.0f;
+                float d_g1 = 0.0f, d_inv_g1 = 0.0f;
+                if (use_g128) {
+                    float m0 = 0.0f;
+                    float m1 = 0.0f;
+                    [[unroll]]
+                    for (uint i = 0; i < EL_W; ++i) {
+                        const float av = abs(reg[i]);
+                        if (i < 4u) {
+                            m0 = max(m0, av);
+                        } else {
+                            m1 = max(m1, av);
+                        }
+                    }
+                    const float amax_g0 = subgroupMax(m0);
+                    const float amax_g1 = subgroupMax(m1);
+                    d_g0 = amax_g0 / 127.0f;
+                    d_g1 = amax_g1 / 127.0f;
+                    d_inv_g0 = d_g0 != 0.0f ? 1.0f / d_g0 : 0.0f;
+                    d_inv_g1 = d_g1 != 0.0f ? 1.0f / d_g1 : 0.0f;
+                }
+                [[unroll]]
+                for (uint i = 0; i < EL_W; ++i) {
+                    const float value = reg[i];
+                    float d, d_inv;
+                    if (use_g128) {
+                        d     = i < 4u ? d_g0     : d_g1;
+                        d_inv = i < 4u ? d_inv_g0 : d_inv_g1;
+                    } else {
+                        const float amax = subgroupMax(abs(value));
+                        d = amax / 127.0f;
+                        d_inv = d != 0.0f ? 1.0f / d : 0.0f;
+                    }
+                    const float qf = round(value * d_inv);
+
+                    const int qi = int(qf) & 0xFF;
+                    const uint q0 = uint(subgroupShuffle(qi, base_lane + 0u));
+                    const uint q1 = uint(subgroupShuffle(qi, base_lane + 1u));
+                    const uint q2 = uint(subgroupShuffle(qi, base_lane + 2u));
+                    const uint q3 = uint(subgroupShuffle(qi, base_lane + 3u));
+                    const uint ib = ib_base + i;
+                    if ((tid & 3u) == 0u) {
+                        data_q8[ib >> 2].qs[(ib & 3u) * 8u + (tid >> 2)] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+                    }
+                    if (skip_qsum) {
+                        if (tid == 0u) {
+                            data_q8[ib >> 2].ds[ib & 3u] = f16vec2(float16_t(d), float16_t(0.0));
+                        }
+                    } else {
+                        const float qsum = subgroupAdd(qf);
+                        if (tid == 0u) {
+                            data_q8[ib >> 2].ds[ib & 3u] = f16vec2(vec2(d, qsum * d));
+                        }
+                    }
+                }
+            }
+#else
             [[unroll]]
             for (uint i = 0; i < EL_W; ++i) {
                 data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
             }
+#endif
 #ifdef FWHT_SHMEM
         }
         barrier();

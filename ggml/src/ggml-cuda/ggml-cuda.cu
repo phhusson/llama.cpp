@@ -221,20 +221,6 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
-static bool ggml_cuda_is_dmabuf(const ggml_tensor * tensor) {
-#if defined(GGML_USE_HIP) && defined(GGML_USE_DMABUF)
-    return tensor && tensor->buffer && strcmp(ggml_backend_buft_name(tensor->buffer->buft), GGML_DMABUF_NAME) == 0;
-#else
-    GGML_UNUSED(tensor);
-    return false;
-#endif
-}
-
-static bool ggml_cuda_unpadded_dmabuf(const ggml_tensor * tensor) {
-    // Shared allocations do not include the extra padding used by quantized kernels.
-    return ggml_cuda_is_dmabuf(tensor) && ggml_is_quantized(tensor->type) && tensor->ne[0] % MATRIX_ROW_PADDING != 0;
-}
-
 #if defined(GGML_USE_HIP) && defined(GGML_USE_DMABUF)
 struct ggml_cuda_dmabuf_mapping {
     int fd;

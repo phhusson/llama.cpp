@@ -4,6 +4,11 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -627,8 +632,189 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
+namespace {
+
+struct dflash_head_quant_cache {
+    std::mutex            mtx;
+    const ggml_tensor   * orig_key  = nullptr;
+    ggml_type             qtype_key = GGML_TYPE_COUNT;
+    ggml_context        * ctx       = nullptr;
+    ggml_backend_buffer_t buf       = nullptr;
+    ggml_tensor         * weight    = nullptr;
+
+    ~dflash_head_quant_cache() {
+        if (buf) ggml_backend_buffer_free(buf);
+        if (ctx) ggml_free(ctx);
+    }
+
+    ggml_tensor * get(ggml_tensor * orig, ggml_type qtype) {
+        if (!orig || !orig->buffer || !orig->data || qtype == GGML_TYPE_COUNT || orig->type == qtype) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        if (weight && orig_key == orig && qtype_key == qtype) {
+            return weight;
+        }
+        if (buf) { ggml_backend_buffer_free(buf); buf = nullptr; }
+        if (ctx) { ggml_free(ctx); ctx = nullptr; }
+        weight = nullptr;
+
+        const int64_t ne0 = orig->ne[0];
+        const int64_t ne1 = orig->ne[1];
+        const auto * src_traits = ggml_get_type_traits(orig->type);
+        if (!src_traits || !src_traits->to_float) {
+            return nullptr;
+        }
+
+        std::vector<uint8_t> src_raw(ggml_nbytes(orig));
+        ggml_backend_tensor_get(orig, src_raw.data(), 0, src_raw.size());
+
+        ggml_init_params ip{};
+        ip.mem_size = ggml_tensor_overhead() * 4;
+        ip.no_alloc = true;
+        ctx = ggml_init(ip);
+        weight = ggml_new_tensor_2d(ctx, qtype, ne0, ne1);
+        ggml_set_name(weight, "dflash_quant_lm_head");
+
+        const size_t dst_row_bytes = ggml_row_size(qtype, ne0);
+        const size_t src_row_bytes = orig->nb[1];
+        std::vector<uint8_t> dst_raw(size_t(ne1) * dst_row_bytes);
+
+        ggml_quantize_init(qtype);
+        const unsigned n_thr = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> workers;
+        workers.reserve(n_thr);
+        for (unsigned t = 0; t < n_thr; ++t) {
+            workers.emplace_back([&, t]() {
+                const int64_t r0 = (ne1 * int64_t(t)) / int64_t(n_thr);
+                const int64_t r1 = (ne1 * int64_t(t + 1)) / int64_t(n_thr);
+                std::vector<float> row_f32((size_t) ne0);
+                for (int64_t r = r0; r < r1; ++r) {
+                    src_traits->to_float(src_raw.data() + size_t(r) * src_row_bytes, row_f32.data(), ne0);
+                    ggml_quantize_chunk(qtype, row_f32.data(), dst_raw.data() + size_t(r) * dst_row_bytes, 0, 1, ne0, nullptr);
+                }
+            });
+        }
+        for (auto & th : workers) th.join();
+
+        ggml_backend_buffer_type_t dst_buft = ggml_backend_buffer_get_type(orig->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(dst_buft)) {
+            dst_buft = ggml_backend_dev_buffer_type(dev);
+        }
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, dst_buft);
+        if (!buf) {
+            ggml_free(ctx); ctx = nullptr; weight = nullptr;
+            return nullptr;
+        }
+        ggml_backend_tensor_set(weight, dst_raw.data(), 0, dst_raw.size());
+        orig_key  = orig;
+        qtype_key = qtype;
+        LLAMA_LOG_INFO("dflash: built %s draft lm_head (%.1f MiB vs %.1f MiB %s)\n",
+            ggml_type_name(qtype),
+            double(dst_raw.size()) / (1024.0 * 1024.0),
+            double(src_raw.size()) / (1024.0 * 1024.0),
+            ggml_type_name(orig->type));
+        return weight;
+    }
+};
+
+static dflash_head_quant_cache & get_dflash_head_quant_cache() {
+    static dflash_head_quant_cache inst;
+    return inst;
+}
+
+} // namespace
+
+int64_t llama_dflash_2stage_head_k() {
+    static const int64_t k = []() -> int64_t {
+        if (const char * env = std::getenv("GGML_DFLASH_2STAGE_HEAD")) {
+            return std::atoi(env);
+        }
+        return 0;
+    }();
+    return k;
+}
+
+ggml_type llama_dflash_2stage_head_type() {
+    static const ggml_type qtype = []() -> ggml_type {
+        const char * env = std::getenv("GGML_DFLASH_2STAGE_TYPE");
+        if (env && *env) {
+            if (std::strcmp(env, "q1_0") == 0) return GGML_TYPE_Q1_0;
+            if (std::strcmp(env, "q2_0") == 0) return GGML_TYPE_Q2_0;
+            if (std::strcmp(env, "q2_k") == 0) return GGML_TYPE_Q2_K;
+            if (std::strcmp(env, "q4_0") == 0) return GGML_TYPE_Q4_0;
+        }
+        return GGML_TYPE_Q2_0;
+    }();
+    return qtype;
+}
+
+ggml_type llama_dflash_head_type() {
+    static const ggml_type qtype = []() -> ggml_type {
+        const char * env = std::getenv("GGML_DFLASH_HEAD_TYPE");
+        if (!env || !*env) return GGML_TYPE_Q4_0;
+        if (std::strcmp(env, "none") == 0)    return GGML_TYPE_COUNT;
+        if (std::strcmp(env, "q4_0") == 0)    return GGML_TYPE_Q4_0;
+        if (std::strcmp(env, "q4_k") == 0)    return GGML_TYPE_Q4_K;
+        if (std::strcmp(env, "q3_k") == 0)    return GGML_TYPE_Q3_K;
+        if (std::strcmp(env, "q2_k") == 0)    return GGML_TYPE_Q2_K;
+        if (std::strcmp(env, "q2_0") == 0)    return GGML_TYPE_Q2_0;
+        if (std::strcmp(env, "q1_0") == 0)    return GGML_TYPE_Q1_0;
+        if (std::strcmp(env, "iq3_s") == 0)   return GGML_TYPE_IQ3_S;
+        if (std::strcmp(env, "d4_int8") == 0) return GGML_TYPE_D4_INT8;
+        return GGML_TYPE_Q4_0;
+    }();
+    return qtype;
+}
+
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
+    auto * orig_output = get_lm_head(*this, model);
+
+    const int64_t dflash_2stage_k = llama_dflash_2stage_head_k();
+    if (dflash_2stage_k > 0 && !model.d2t && cur->ne[1] >= 1 && cur->ne[1] <= 64 && orig_output && orig_output->buffer) {
+        if (ggml_tensor * coarse_w = llama_get_2stage_coarse_head(orig_output, llama_dflash_2stage_head_type())) {
+            const int64_t n_out   = cur->ne[1];
+            const int64_t n_vocab_w = orig_output->ne[1];
+            const int64_t n_vocab = std::min<int64_t>(n_vocab_w, (int64_t) model.vocab.n_tokens());
+            const int64_t k_eff   = std::min<int64_t>(dflash_2stage_k, n_vocab);
+
+            ggml_tensor * coarse = build_lora_mm(coarse_w, cur); // [n_vocab_w, n_out]
+            if (coarse->ne[0] > n_vocab) {
+                coarse = ggml_cont(ctx0, ggml_view_2d(ctx0, coarse, n_vocab, n_out, coarse->nb[1], 0));
+            }
+            ggml_tensor * top_ids = ggml_top_k(ctx0, coarse, (int) k_eff); // [k_eff, n_out] I32
+
+            ggml_tensor * top_ids_1d = ggml_reshape_1d(ctx0, top_ids, k_eff * n_out);
+            ggml_tensor * w_exact    = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, orig_output, top_ids_1d), n_embd, k_eff, n_out);
+            ggml_tensor * cur_3d     = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_out);
+            ggml_tensor * exact_vals = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, w_exact, cur_3d), 1, k_eff, n_out);
+
+            if (model.dflash_selector_hidden) {
+                if (hparams.f_logit_scale != 0.0f) {
+                    exact_vals = ggml_scale(ctx0, exact_vals, hparams.f_logit_scale);
+                }
+                if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
+                    exact_vals = ggml_scale(ctx0, exact_vals, 1.0f / hparams.f_final_logit_softcapping);
+                    exact_vals = ggml_tanh(ctx0, exact_vals);
+                    exact_vals = ggml_scale(ctx0, exact_vals, hparams.f_final_logit_softcapping);
+                }
+            }
+
+            ggml_tensor * base = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_out), -1e4f);
+            cur = ggml_reshape_2d(ctx0, ggml_set_rows(ctx0, base, exact_vals, top_ids), n_vocab, n_out);
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+            return cur;
+        }
+    }
+
+    auto * output = orig_output;
+    const ggml_type dflash_head_qtype = llama_dflash_head_type();
+    if (dflash_2stage_k == 0 && dflash_head_qtype != GGML_TYPE_COUNT && output && output->buffer) {
+        if (ggml_tensor * qw = llama_get_2stage_coarse_head(output, dflash_head_qtype)) {
+            output = qw;
+        }
+    }
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

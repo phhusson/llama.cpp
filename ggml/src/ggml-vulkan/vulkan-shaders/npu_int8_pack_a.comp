@@ -1,0 +1,131 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "types.glsl"
+
+#if defined(DATA_A_D4_INT8)
+#include "d4e8_codebooks.glsl"
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint M;
+    uint K;
+    uint tm_core;
+    uint n_tk;
+} p;
+
+#if defined(DATA_A_D4_INT8)
+layout (binding = 0) readonly buffer A_SRC { block_d4_int8 data_a[]; };
+#elif defined(DATA_A_Q8_0)
+layout (binding = 0) readonly buffer A_SRC { block_q8_0 data_a[]; };
+#endif
+
+layout (binding = 1) writeonly buffer A_DST { uvec2 data_dst[]; };
+layout (binding = 2) writeonly buffer SCALE_A { float scale_a[]; };
+
+shared float sh_max[128];
+
+void main() {
+    const uint m   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (m >= p.M) {
+        return;
+    }
+
+#if defined(DATA_A_D4_INT8)
+    for (uint i = tid; i < 256u; i += 128u) {
+        d4_grid_lds[i] = d4_int8_grid_const[i];
+    }
+    const uint nb = p.K >> 8u; // K / 256
+    const uint row_blk_base = m * nb;
+    float local_max = 0.0f;
+    for (uint b = tid; b < nb; b += 128u) {
+        local_max = max(local_max, abs(data_a[row_blk_base + b].d));
+    }
+#elif defined(DATA_A_Q8_0)
+    const uint nb = p.K >> 5u; // K / 32
+    const uint row_blk_base = m * nb;
+    float local_max = 0.0f;
+    for (uint b = tid; b < nb; b += 128u) {
+        local_max = max(local_max, abs(float(data_a[row_blk_base + b].d)));
+    }
+#endif
+
+    sh_max[tid] = local_max;
+    barrier();
+
+    [[unroll]] for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
+        }
+        barrier();
+    }
+
+    const float max_d = sh_max[0];
+    if (tid == 0u) {
+        scale_a[m] = max_d;
+    }
+    const float inv_max_d = (max_d > 0.0f) ? (1.0f / max_d) : 0.0f;
+
+    const uint tm   = m / p.tm_core;
+    const uint m_in = m - tm * p.tm_core;
+    const uint r    = m_in >> 2u;
+    const uint ii   = m_in & 3u;
+    const uint tile_u64_stride = p.tm_core * 16u;
+    const uint n_k8 = p.K >> 3u; // K / 8
+
+    for (uint k8_global = tid; k8_global < n_k8; k8_global += 128u) {
+        const uint tk = k8_global >> 4u;
+        const uint k  = k8_global & 15u;
+
+        float blk_d;
+        ivec4 w0;
+        ivec4 w1;
+
+#if defined(DATA_A_D4_INT8)
+        const uint b  = k8_global >> 5u; // / 32
+        const uint kg = k8_global & 31u;
+        const uint ib = row_blk_base + b;
+        blk_d = data_a[ib].d;
+        const uint sh0 = uint(data_a[ib].shapes[kg * 2u]);
+        const uint sh1 = uint(data_a[ib].shapes[kg * 2u + 1u]);
+        const uint sgn = uint(data_a[ib].signs[kg]);
+        const ivec4 v0 = ivec4(unpack8(d4_grid_lds[sh0]));
+        const ivec4 v1 = ivec4(unpack8(d4_grid_lds[sh1]));
+        const ivec4 m0 = -(ivec4(sgn,       sgn >> 1u, sgn >> 2u, sgn >> 3u) & 1);
+        const ivec4 m1 = -(ivec4(sgn >> 4u, sgn >> 5u, sgn >> 6u, sgn >> 7u) & 1);
+        w0 = (v0 ^ m0) - m0;
+        w1 = (v1 ^ m1) - m1;
+#elif defined(DATA_A_Q8_0)
+        const uint b  = k8_global >> 2u; // / 4
+        const uint kg = k8_global & 3u;
+        const uint ib = row_blk_base + b;
+        blk_d = float(data_a[ib].d);
+        const uint base_q = kg * 8u;
+        w0 = ivec4(
+            int(data_a[ib].qs[base_q + 0u]),
+            int(data_a[ib].qs[base_q + 1u]),
+            int(data_a[ib].qs[base_q + 2u]),
+            int(data_a[ib].qs[base_q + 3u]));
+        w1 = ivec4(
+            int(data_a[ib].qs[base_q + 4u]),
+            int(data_a[ib].qs[base_q + 5u]),
+            int(data_a[ib].qs[base_q + 6u]),
+            int(data_a[ib].qs[base_q + 7u]));
+#endif
+
+        const float ratio = blk_d * inv_max_d;
+        const ivec4 q0 = clamp(ivec4(round(vec4(w0) * ratio)), ivec4(-127), ivec4(127));
+        const ivec4 q1 = clamp(ivec4(round(vec4(w1) * ratio)), ivec4(-127), ivec4(127));
+
+        const uint dst_idx = (tm * p.n_tk + tk) * tile_u64_stride + (r * 16u + k) * 4u + ii;
+        data_dst[dst_idx] = uvec2(pack32(i8vec4(q0)), pack32(i8vec4(q1)));
+    }
+}

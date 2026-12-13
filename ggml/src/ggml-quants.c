@@ -2,6 +2,7 @@
 #include "ggml-common.h"
 
 #include "ggml-quants.h"
+#include "d4e8_codebooks.h"
 #include "ggml-impl.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -5858,6 +5859,26 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_nl, data, nb);
             } break;
 
+        case GGML_TYPE_D4_INT8:
+            {
+                if (nb % sizeof(block_d4_int8) != 0) return false;
+                const block_d4_int8 * b = (const block_d4_int8 *) data;
+                const size_t n = nb / sizeof(block_d4_int8);
+                for (size_t i = 0; i < n; ++i) {
+                    if (!isfinite(b[i].d)) return false;
+                }
+            } break;
+
+        case GGML_TYPE_E8_INT8:
+            {
+                if (nb % sizeof(block_e8_int8) != 0) return false;
+                const block_e8_int8 * b = (const block_e8_int8 *) data;
+                const size_t n = nb / sizeof(block_e8_int8);
+                for (size_t i = 0; i < n; ++i) {
+                    if (!isfinite(b[i].d)) return false;
+                }
+            } break;
+
         case GGML_TYPE_I8:
         case GGML_TYPE_I16:
         case GGML_TYPE_I32:
@@ -5872,4 +5893,151 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     }
 
     return true;
+}
+
+// ============================================================================
+// D4_INT8 (3.125 bpw) & E8_INT8 (2.125 bpw) Spherical INT8 VQ Formats
+// ============================================================================
+
+void dequantize_row_d4_int8(const block_d4_int8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_D4_INT8 == 0);
+    const int64_t nb = k / QK_D4_INT8;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = x[ib].d;
+        float * out = y + ib * QK_D4_INT8;
+        for (int g = 0; g < 64; ++g) {
+            const uint8_t * mag = d4_int8_grid[x[ib].shapes[g]];
+            const uint8_t sb = x[ib].signs[g >> 1] >> ((g & 1) * 4);
+            for (int j = 0; j < 4; ++j) {
+                const int m = (int) mag[j];
+                const int q = ((sb >> j) & 1) ? -m : m;
+                out[g * 4 + j] = d * (float) q;
+            }
+        }
+    }
+}
+
+void dequantize_row_e8_int8(const block_e8_int8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8_INT8 == 0);
+    const int64_t nb = k / QK_E8_INT8;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = x[ib].d;
+        float * out = y + ib * QK_E8_INT8;
+        for (int g = 0; g < 32; ++g) {
+            const uint8_t * mag = e8_int8_grid[x[ib].shapes[g]];
+            const uint8_t sb = x[ib].signs[g];
+            for (int j = 0; j < 8; ++j) {
+                const int m = (int) mag[j];
+                const int q = ((sb >> j) & 1) ? -m : m;
+                out[g * 8 + j] = d * (float) q;
+            }
+        }
+    }
+}
+
+void quantize_row_d4_int8_ref(const float * GGML_RESTRICT x, block_d4_int8 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_D4_INT8 == 0);
+    const int64_t nb = k / QK_D4_INT8;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * QK_D4_INT8;
+        float sum2 = 0.0f;
+        for (int i = 0; i < QK_D4_INT8; ++i) sum2 += xb[i] * xb[i];
+        const float rms = sqrtf(sum2 / (float) QK_D4_INT8);
+        const float inv_d = rms > 1e-12f ? (31.5f / rms) : 0.0f;
+
+        memset(y[ib].signs, 0, sizeof(y[ib].signs));
+        float sum_xq = 0.0f, sum_qq = 0.0f;
+        for (int g = 0; g < 64; ++g) {
+            float v[4];
+            uint8_t sbits = 0;
+            for (int j = 0; j < 4; ++j) {
+                const float val = xb[g * 4 + j];
+                if (val < 0.0f) sbits |= (uint8_t)(1u << j);
+                v[j] = fabsf(val) * inv_d;
+            }
+            int best_c = 0;
+            float best_d2 = FLT_MAX;
+            for (int c = 0; c < 256; ++c) {
+                const uint8_t * cg = d4_int8_grid[c];
+                float d0 = v[0] - (float) cg[0];
+                float d1 = v[1] - (float) cg[1];
+                float d2 = v[2] - (float) cg[2];
+                float d3 = v[3] - (float) cg[3];
+                float dist = d0*d0 + d1*d1 + d2*d2 + d3*d3;
+                if (dist < best_d2) { best_d2 = dist; best_c = c; }
+            }
+            y[ib].shapes[g] = (uint8_t) best_c;
+            y[ib].signs[g >> 1] |= (uint8_t)(sbits << ((g & 1) * 4));
+            const uint8_t * cg = d4_int8_grid[best_c];
+            for (int j = 0; j < 4; ++j) {
+                const float q = ((sbits >> j) & 1) ? -(float) cg[j] : (float) cg[j];
+                sum_xq += xb[g * 4 + j] * q;
+                sum_qq += q * q;
+            }
+        }
+        y[ib].d = sum_qq > 1e-12f ? (sum_xq / sum_qq) : 0.0f;
+    }
+}
+
+void quantize_row_e8_int8_ref(const float * GGML_RESTRICT x, block_e8_int8 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8_INT8 == 0);
+    const int64_t nb = k / QK_E8_INT8;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * QK_E8_INT8;
+        float sum2 = 0.0f;
+        for (int i = 0; i < QK_E8_INT8; ++i) sum2 += xb[i] * xb[i];
+        const float rms = sqrtf(sum2 / (float) QK_E8_INT8);
+        const float inv_d = rms > 1e-12f ? (31.5f / rms) : 0.0f;
+
+        float sum_xq = 0.0f, sum_qq = 0.0f;
+        for (int g = 0; g < 32; ++g) {
+            float v[8];
+            uint8_t sbits = 0;
+            for (int j = 0; j < 8; ++j) {
+                const float val = xb[g * 8 + j];
+                if (val < 0.0f) sbits |= (uint8_t)(1u << j);
+                v[j] = fabsf(val) * inv_d;
+            }
+            int best_c = 0;
+            float best_d2 = FLT_MAX;
+            for (int c = 0; c < 256; ++c) {
+                const uint8_t * cg = e8_int8_grid[c];
+                float dist = 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    float dj = v[j] - (float) cg[j];
+                    dist += dj * dj;
+                }
+                if (dist < best_d2) { best_d2 = dist; best_c = c; }
+            }
+            y[ib].shapes[g] = (uint8_t) best_c;
+            y[ib].signs[g]  = sbits;
+            const uint8_t * cg = e8_int8_grid[best_c];
+            for (int j = 0; j < 8; ++j) {
+                const float q = ((sbits >> j) & 1) ? -(float) cg[j] : (float) cg[j];
+                sum_xq += xb[g * 8 + j] * q;
+                sum_qq += q * q;
+            }
+        }
+        y[ib].d = sum_qq > 1e-12f ? (sum_xq / sum_qq) : 0.0f;
+    }
+}
+
+size_t quantize_d4_int8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    UNUSED(imatrix);
+    assert(n_per_row % QK_D4_INT8 == 0);
+    const size_t row_size = (size_t)(n_per_row / QK_D4_INT8) * sizeof(block_d4_int8);
+    for (int64_t r = 0; r < nrows; ++r) {
+        quantize_row_d4_int8_ref(src + r * n_per_row, (block_d4_int8 *)((char *) dst + r * row_size), n_per_row);
+    }
+    return (size_t) nrows * row_size;
+}
+
+size_t quantize_e8_int8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    UNUSED(imatrix);
+    assert(n_per_row % QK_E8_INT8 == 0);
+    const size_t row_size = (size_t)(n_per_row / QK_E8_INT8) * sizeof(block_e8_int8);
+    for (int64_t r = 0; r < nrows; ++r) {
+        quantize_row_e8_int8_ref(src + r * n_per_row, (block_e8_int8 *)((char *) dst + r * row_size), n_per_row);
+    }
+    return (size_t) nrows * row_size;
 }

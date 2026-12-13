@@ -1738,6 +1738,12 @@ struct llama_model_dflash : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// Shared quantized coarse LM head cache for 2-stage shortlist decoding (target + DFlash/DFlash2)
+ggml_tensor * llama_get_2stage_coarse_head(ggml_tensor * orig, ggml_type qtype);
+int64_t       llama_dflash_2stage_head_k();
+ggml_type     llama_dflash_2stage_head_type();
+ggml_type     llama_dflash_head_type();
+
 struct llama_model_mistral_large4 : public llama_model_base {
     llama_model_mistral_large4(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

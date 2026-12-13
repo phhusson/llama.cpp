@@ -1,0 +1,85 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint N_npu;
+    uint K;
+    uint n_offset;
+    uint stride_b;
+} p;
+
+layout (binding = 0) readonly buffer B_SRC { float data_b[]; };
+layout (binding = 1) writeonly buffer B_DST { uint data_dst[]; };
+layout (binding = 2) writeonly buffer SCALE_B { float scale_b[]; };
+
+shared float sh_max[8][8];
+shared float sh_inv[8];
+shared int   sh_q[8][9];
+
+void main() {
+    const uint wg  = gl_WorkGroupID.x;
+    const uint tn  = wg >> 3u;
+    const uint c   = wg & 7u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nn  = tid >> 3u; // 0..7 token in group
+    const uint kk  = tid & 7u;  // 0..7 k lane
+
+    const uint n_local = tn * 64u + c * 8u + nn;
+    if (n_local >= p.N_npu) {
+        return;
+    }
+    const uint n_src    = p.n_offset + n_local;
+    const uint row_base = n_src * p.stride_b;
+
+    float tmax = 0.0f;
+    for (uint k = kk; k < p.K; k += 8u) {
+        tmax = max(tmax, abs(data_b[row_base + k]));
+    }
+    sh_max[nn][kk] = tmax;
+    barrier();
+
+    if (kk < 4u) {
+        sh_max[nn][kk] = max(sh_max[nn][kk], sh_max[nn][kk + 4u]);
+    }
+    barrier();
+    if (kk < 2u) {
+        sh_max[nn][kk] = max(sh_max[nn][kk], sh_max[nn][kk + 2u]);
+    }
+    barrier();
+    if (kk == 0u) {
+        const float m = max(sh_max[nn][0], sh_max[nn][1]);
+        sh_inv[nn] = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        scale_b[n_local] = m / 127.0f;
+    }
+    barrier();
+
+    const float inv_s = sh_inv[nn];
+    const uint n_tk = p.K >> 7u; // K / 128
+
+    for (uint tk = 0u; tk < n_tk; ++tk) {
+        const uint tile_u32 = (tn * n_tk + tk) * 2048u;
+        for (uint k8 = 0u; k8 < 16u; ++k8) {
+            const uint k_idx = tk * 128u + k8 * 8u + kk;
+            const float val = data_b[row_base + k_idx];
+            sh_q[kk][nn] = clamp(int(round(val * inv_s)), -127, 127);
+            barrier();
+
+            if (tid < 16u) {
+                const uint out_kk = tid >> 1u;
+                const uint half_n = (tid & 1u) * 4u;
+                const uint packed = pack32(i8vec4(
+                    sh_q[out_kk][half_n + 0u],
+                    sh_q[out_kk][half_n + 1u],
+                    sh_q[out_kk][half_n + 2u],
+                    sh_q[out_kk][half_n + 3u]));
+                data_dst[tile_u32 + (k8 * 8u + c) * 16u + tid] = packed;
+            }
+            barrier();
+        }
+    }
+}

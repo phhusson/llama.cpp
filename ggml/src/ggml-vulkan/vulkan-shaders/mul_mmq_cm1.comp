@@ -21,6 +21,9 @@
 #ifndef MUL_MAT_ID
 #include "mul_mm_schedule.glsl"
 #endif
+#if defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8)
+#include "d4e8_codebooks.glsl"
+#endif
 
 #if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4)
 #define KSCALES 2
@@ -38,11 +41,18 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
+#ifdef FUSED_HC_PRE_GATED
+layout (binding = 2) writeonly buffer D {vec4 data_d[];};
+layout (binding = 3) readonly buffer XN {vec4 data_xn[];};
+layout (binding = 3) readonly buffer XN16 {uvec2 data_xn16[];};
+#else
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+layout (binding = 5) readonly buffer Scale {float data_scale[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -65,6 +75,13 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint stride_a_k;
+    uint stride_scale;
+    uint stride_scale_expert;
+    uint a_index_size;
+    uint scale_nb1;
+    uint scale_nb2;
+    uint has_scale;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -91,7 +108,7 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) && !(defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128))
 #define BK_STEP 2
 #else
 #define BK_STEP 4
@@ -102,13 +119,19 @@ const uint QPITCH = BK_STEP * (BK / 4) + 4;
 shared uint32_t buf_a_qs[BM * QPITCH];
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
+#elif defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+shared float buf_a_d[BM];
 #else
 shared float buf_a_d[BM * BK_STEP * KSCALES];
 #endif
 
 // uvec4 so that the B stores and fragment loads move 16 bytes per access
 shared uvec4 buf_b_qs[BN * QPITCH / 4];
+#if defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+shared float buf_b_d[BN];
+#else
 shared float buf_b_d[BN * BK_STEP];
+#endif
 
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared float buf_b_s[BN * BK_STEP];
@@ -118,7 +141,11 @@ shared float buf_b_s[BN * BK_STEP];
 shared int8_t cm1_kvalues[16];
 #endif
 
-#if defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4)
+#ifdef FUSED_HC_PRE_GATED
+shared float sh_gate[64 * 64];
+#endif
+
+#if defined(DATA_A_QUANT_K) || defined(DATA_A_Q2_0) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4) || defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8)
 #define LOAD_VEC_A 8
 #else
 #define LOAD_VEC_A (4 * QUANT_R)
@@ -181,6 +208,10 @@ void main() {
     }
 #endif
     barrier();
+#elif defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
+    init_iq_shmem(gl_WorkGroupSize);
+#elif defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8)
+    init_d4e8_shmem(gl_WorkGroupSize);
 #endif
 
     const uint blocks_m = (p.M + BM - 1) / BM;
@@ -190,7 +221,7 @@ void main() {
     const uint ir = gl_WorkGroupID.x % blocks_m;
 #else
     const uint blocks_n = (p.N + BN - 1) / BN;
-#if defined(DATA_A_IQ4_XS)
+#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8)
     const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 32;
 #else
     const uint a_panel_bytes = BM * p.K + (BM * p.K) / 16;
@@ -230,8 +261,23 @@ void main() {
     const uint loadstride_a = BLOCK_SIZE * LOAD_VEC_A / BK;
     const uint loadstride_b = BLOCK_SIZE * LOAD_VEC_B / BK;
 
+    // Double-buffering: prefetch registers
+    const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
+    const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
+
 #ifdef MUL_MAT_ID
     load_row_ids(row_begin);
+    uint b_ib_base[B_LOADS];
+    [[unroll]] for (uint li = 0; li < B_LOADS; li++) {
+        const uint buf_ib = loadc_b + li * loadstride_b;
+        if (buf_ib < _ne1) {
+            const u16vec2 row_idx = row_ids[buf_ib];
+            b_ib_base[li] = row_idx.y * (p.batch_stride_b / BK)
+                          + (row_idx.x % p.ne11) * (p.stride_b / BK);
+        } else {
+            b_ib_base[li] = 0u;
+        }
+    }
 #endif
 
 #ifdef MUL_MAT_ID
@@ -256,20 +302,19 @@ void main() {
 #endif
 
     ACC_TYPE sums[cms_per_row * cms_per_col * CM_ELEMS];
+#ifdef FUSED_HC_PRE_GATED
+    vec4 mixed_reg[8];
+    [[unroll]] for (uint i = 0; i < 8u; i++) {
+        mixed_reg[i] = vec4(0.0f);
+    }
+#else
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
         sums[i] = ACC_TYPE(0.0);
     }
-
-    // Double-buffering: prefetch registers
-    const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
-    const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
+#endif
 
     block_a_prefetch pre_a[A_LOADS * BK_STEP];
     block_b_prefetch pre_b[B_LOADS * BK_STEP];
-
-    if (start_k < end_k) {
-        PREFETCH_BLOCK(start_k)
-    }
 
     const uint a_row0 = warp_r * WM;
     const uint b_col0 = warp_c * WN;
@@ -278,6 +323,19 @@ void main() {
 #else
     const bool active_col_tile = ic * BN + b_col0 < p.N;
 #endif
+
+#ifdef FUSED_HC_PRE_GATED
+    for (uint ih = 0u; ih < 4u; ++ih) {
+        [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
+            sums[i] = ACC_TYPE(0.0);
+        }
+        pos_a_ib = ((ih * p.M + ir * BM) * p.stride_a + start_k) / BK;
+        pos_b_ib = (ic * BN * p.stride_b + start_k) / BK;
+#endif
+
+    if (start_k < end_k) {
+        PREFETCH_BLOCK(start_k)
+    }
 
     barrier();
 
@@ -295,6 +353,59 @@ void main() {
         }
 
         if (active_col_tile) {
+#if defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+        {
+            // D4_INT8 has 1 float scale per 256 weights; Q8_128 has 1 fp16 scale per 128 activations.
+            // Accumulate all BK_STEP * K_SUB (8 dense / 4 MoE) INT8 WMMAs purely in int32 before scaling once!
+            const uint K_SUB = BK / TK;
+            coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[cms_per_row * cms_per_col];
+            [[unroll]] for (uint t = 0; t < cms_per_row * cms_per_col; t++) {
+                acc[t] = coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
+                    USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
+            }
+
+            [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
+                [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+                    coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
+                    coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col];
+                    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                        coopMatLoad(cache_a[r], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        coopMatLoad(cache_b[c], buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                        [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                            acc[r * cms_per_col + c] = coopMatMulAdd(cache_a[r], cache_b[c], acc[r * cms_per_col + c]);
+                        }
+                    }
+                }
+            }
+
+            float scale_b[cms_per_col];
+            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                scale_b[c] = buf_b_d[b_col0 + c * TN + elem_col0];
+            }
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                float scale_a[CM_ELEMS];
+                float nbias_a[CM_ELEMS];
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                    scale_a[e] = buf_a_d[a_row0 + r * TM + cm_elem_row(e)];
+                    if (USE_MAGIC_BIAS) {
+                        nbias_a[e] = -ACC_BIAS_F * scale_a[e];
+                    }
+                }
+                [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                    const uint tile_idx = r * cms_per_col + c;
+                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                        sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
+                            sums[tile_idx * CM_ELEMS + e], int(acc[tile_idx][e]),
+                            scale_a[e], nbias_a[e], scale_b[c], -0.0);
+                    }
+                }
+            }
+        }
+#else
         [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
             const uint K_SUB = BK / TK;
 
@@ -436,10 +547,59 @@ void main() {
             }
 #endif // KSCALES
         }
+#endif // DATA_A_D4_INT8 && DATA_B_Q8_128
         }
 
         barrier();
     }
+
+#ifdef FUSED_HC_PRE_GATED
+        {
+            const uint tid = gl_LocalInvocationID.x;
+            const uint r4 = tid & 15u;
+            const uint c_base = tid >> 4;
+            const uint row_g = ir * BM + r4 * 4u;
+            [[unroll]] for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                const uint col_lo = half_i * 64u;
+                const uint col_hi = col_lo + 64u;
+                [[unroll]] for (uint c = 0u; c < cms_per_col; ++c) {
+                    const uint col_local = b_col0 + c * TN + elem_col0;
+                    if (col_local >= col_lo && col_local < col_hi) {
+                        const uint c_sub = col_local - col_lo;
+                        [[unroll]] for (uint r = 0u; r < cms_per_row; ++r) {
+                            const uint tile_idx = r * cms_per_col + c;
+                            [[unroll]] for (uint e = 0u; e < CM_ELEMS; ++e) {
+                                const uint row_local = a_row0 + r * TM + cm_elem_row(e);
+                                sh_gate[c_sub * 64u + row_local] = float(sums[tile_idx * CM_ELEMS + e]);
+                            }
+                        }
+                    }
+                }
+                barrier();
+                [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
+                    const uint c_sub = ci * 16u + c_base;
+                    const uint col_g = ic * BN + col_lo + c_sub;
+                    if (col_g < p.N && row_g < p.M) {
+                        const uint base_sh = c_sub * 64u + r4 * 4u;
+                        const vec4 gate4 = vec4(sh_gate[base_sh + 0u], sh_gate[base_sh + 1u],
+                                                sh_gate[base_sh + 2u], sh_gate[base_sh + 3u]);
+                        const vec4 sig4 = 1.0f / (1.0f + exp(-gate4));
+                        const uint xn_idx = (col_g * (4u * p.M) + ih * p.M + row_g) >> 2;
+                        vec4 xn4;
+                        if (p.batch_stride_a != 0u) {
+                            const uvec2 h = data_xn16[xn_idx];
+                            xn4 = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+                        } else {
+                            xn4 = data_xn[xn_idx];
+                        }
+                        mixed_reg[half_i * 4u + ci] = fma(xn4, sig4, mixed_reg[half_i * 4u + ci]);
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+#endif // FUSED_HC_PRE_GATED
 
 #undef PREFETCH_BLOCK
 #undef STORE_BLOCK_TO_LDS
@@ -448,20 +608,38 @@ void main() {
     const uint dr = ir * BM + a_row0;
     const uint dc = ic * BN + b_col0;
 
-#ifdef MUL_MAT_ID
-    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-        [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+#ifdef FUSED_HC_PRE_GATED
+    {
+        const float hc_scale = uintBitsToFloat(p.batch_stride_d);
+        const uint tid = gl_LocalInvocationID.x;
+        const uint r4 = tid & 15u;
+        const uint c_base = tid >> 4;
+        const uint row_g = ir * BM + r4 * 4u;
+        [[unroll]] for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
+                const uint c_sub = ci * 16u + c_base;
+                const uint col_g = ic * BN + half_i * 64u + c_sub;
+                if (col_g < p.N && row_g < p.M) {
+                    data_d[(col_g * p.stride_d + row_g) >> 2] = mixed_reg[half_i * 4u + ci] * hc_scale;
+                }
+            }
+        }
+    }
+#elif defined(MUL_MAT_ID)
+    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+        const uint col_i = dc + c * TN + elem_col0;
+        if (col_i >= _ne1) continue;
+
+        const u16vec2 row_idx = row_ids[col_i - ic * BN];
+        const float row_scale = (p.has_scale != 0u) ? data_scale[row_idx.x * p.scale_nb1 + row_idx.y * p.scale_nb2] : 1.0;
+        const uint col_store_base = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d;
+        [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
             const uint tile_idx = r * cms_per_col + c;
             [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                const uint col_i = dc + c * TN + elem_col0;
-                if (col_i >= _ne1) continue;
-
                 const uint row_g = dr + r * TM + cm_elem_row(e);
                 if (row_g >= p.M) continue;
 
-                const u16vec2 row_idx = row_ids[col_i - ic * BN];
-                const uint store_offset = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + row_g;
-                data_d[store_offset] = D_TYPE(sums[tile_idx * CM_ELEMS + e]);
+                data_d[col_store_base + row_g] = D_TYPE(sums[tile_idx * CM_ELEMS + e] * row_scale);
             }
         }
     }

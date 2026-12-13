@@ -17,6 +17,14 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#ifdef GGML_USE_VULKAN
+#include "ggml-vulkan.h"
+#endif
+
+#ifdef GGML_USE_AMDXDNA
+#include "ggml-amdxdna.h"
+#endif
+
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -1853,6 +1861,14 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
         return x;
     }
+    if (t.perm_rep <= 1 && cur->op == GGML_OP_RESHAPE && cur->src[0] &&
+        cur->ne[0] == cur->src[0]->ne[0] && ggml_is_contiguous(cur)) {
+        if (ggml_tensor * base = res->get_hdmd_input(cur->src[0], t.rot)) {
+            ggml_tensor * reshaped = ggml_reshape_4d(ctx0, base, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+            res->set_hdmd_input(cur, t.rot, reshaped);
+            return reshaped;
+        }
+    }
     ggml_tensor * x = cur;
     if (t.perm_rep > 1) {
         // tiled [hd, nk, rep] -> grouped [hd, rep, nk] feature order
@@ -2600,6 +2616,68 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+#ifdef GGML_USE_VULKAN
+    {
+        const char * vk_prefill = std::getenv("GGML_VK_MODMAC_PREFILL");
+        const bool allow_batch = (n_tokens <= 4) || (vk_prefill && std::strcmp(vk_prefill, "1") == 0);
+        if (allow_batch && !weight_before_ffn &&
+            ggml_vk_modmac_enabled(il, n_embd, n_expert, n_expert_used)) {
+            ggml_tensor * weights_2d = (weights->op == GGML_OP_RESHAPE && weights->view_src && weights->view_src->ne[0] == n_expert_used && ggml_is_contiguous(weights->view_src))
+                ? weights->view_src
+                : ggml_cont(ctx0, ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens));
+            ggml_tensor * moe_vk = ggml_map_custom3(
+                ctx0, cur, selected_experts, weights_2d,
+                ggml_vk_modmac_moe_op, 1,
+                reinterpret_cast<void *>(static_cast<intptr_t>(il)));
+            cb(moe_vk, "ffn_moe_out_vk_modmac", il);
+            return moe_vk;
+        }
+    }
+#endif
+
+#ifdef GGML_USE_AMDXDNA
+    ggml_tensor * modmac_npu_part = nullptr;
+    if (n_tokens <= 4 && !weight_before_ffn &&
+        ggml_amdxdna_modmac_enabled(il, n_embd, n_expert, n_expert_used)) {
+        const int n_npu = ggml_amdxdna_modmac_npu_experts();
+        if (n_npu >= n_expert_used) {
+            ggml_tensor * weights_2d = (weights->op == GGML_OP_RESHAPE && weights->view_src && weights->view_src->ne[0] == n_expert_used && ggml_is_contiguous(weights->view_src))
+                ? weights->view_src
+                : ggml_cont(ctx0, ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens));
+            ggml_tensor * moe_npu = ggml_map_custom3(
+                ctx0, cur, selected_experts, weights_2d,
+                ggml_amdxdna_modmac_moe_op, 1,
+                reinterpret_cast<void *>(static_cast<intptr_t>(il)));
+            cb(moe_npu, "ffn_moe_out_modmac", il);
+            return moe_npu;
+        } else if (n_npu > 0) {
+            // Heterogeneous split: GPU computes experts [0..n_gpu-1], NPU computes experts [n_gpu..7]
+            const int64_t n_gpu = n_expert_used - n_npu;
+            ggml_tensor * ids_npu = ggml_cont(ctx0, ggml_view_2d(
+                ctx0, selected_experts, n_npu, n_tokens,
+                selected_experts->nb[1], size_t(n_gpu) * selected_experts->nb[0]));
+            ggml_tensor * w_2d = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            ggml_tensor * w_npu = ggml_cont(ctx0, ggml_view_2d(
+                ctx0, w_2d, n_npu, n_tokens,
+                w_2d->nb[1], size_t(n_gpu) * w_2d->nb[0]));
+            modmac_npu_part = ggml_map_custom3(
+                ctx0, cur, ids_npu, w_npu,
+                ggml_amdxdna_modmac_moe_op, 1,
+                reinterpret_cast<void *>(static_cast<intptr_t>(il)));
+            cb(modmac_npu_part, "ffn_moe_out_modmac_split", il);
+
+            // Narrow GPU path to experts [0..n_gpu-1]
+            selected_experts = ggml_cont(ctx0, ggml_view_2d(
+                ctx0, selected_experts, n_gpu, n_tokens,
+                selected_experts->nb[1], 0));
+            ggml_tensor * w_gpu_2d = ggml_cont(ctx0, ggml_view_2d(
+                ctx0, w_2d, n_gpu, n_tokens, w_2d->nb[1], 0));
+            weights = ggml_reshape_3d(ctx0, w_gpu_2d, 1, n_gpu, n_tokens);
+            n_expert_used = n_gpu;
+        }
+    }
+#endif
+
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
@@ -2825,7 +2903,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), uint32_t(n_expert_used));
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -2845,6 +2923,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
     }
+
+#ifdef GGML_USE_AMDXDNA
+    if (modmac_npu_part != nullptr) {
+        moe_out = ggml_add(ctx0, moe_out, modmac_npu_part);
+    }
+#endif
 
     cb(moe_out, "ffn_moe_out", il);
 

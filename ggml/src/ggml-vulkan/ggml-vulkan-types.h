@@ -645,6 +645,71 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_
     { 2, 2, 1 }, // hc_post->src[2] == scale (post)
 };
 
+// scale_out*sigmoid(x) as the hc_post weights (qwen4exp merged down_inject hc_combine)
+static constexpr std::initializer_list<ggml_op> hc_post_gate3_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
+// scale_out*sigmoid(x) -> hc_post -> rms_norm -> mul(w_norm)
+static constexpr std::initializer_list<ggml_op> hc_post_gate3_rms_mul_pattern {
+    GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_rms_mul_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+    { 3, 0, 2 }, // rms->src[0]     == hc_post
+    { 4, 0, 3 }, // mul->src[0]     == rms
+};
+
+// hc_up (MUL_MAT D4_INT8) -> RESHAPE -> DSV4_HC_PRE (gated)
+static constexpr std::initializer_list<ggml_op> hc_up_pre_pattern {
+    GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_up_pre_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul_mat (gate)
+    { 2, 1, 1 }, // hc_pre->src[1]  == reshape (gate_3d)
+};
+
+// prism.hadamard: MUL(x, signs) -> RESHAPE -> MUL_MAT(H_N, GGML_HINT_SRC0_IS_HADAMARD)
+static constexpr std::initializer_list<ggml_op> mul_fwht_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> mul_fwht_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul
+    { 2, 1, 1 }, // mul_mat->src[1] == reshape
+};
+
+// GLU(swiglu_split) -> MUL(signs) -> RESHAPE -> MUL_MAT(H_N)
+static constexpr std::initializer_list<ggml_op> glu_mul_fwht_pattern { GGML_OP_GLU, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> glu_mul_fwht_edges {
+    { 1, 0, 0 }, // mul->src[0]     == glu
+    { 2, 0, 1 }, // reshape->src[0] == mul
+    { 3, 1, 2 }, // mul_mat->src[1] == reshape
+};
+
+// UNARY(SIGMOID) -> MUL -> [RESHAPE ->] MUL(signs) -> RESHAPE -> MUL_MAT(H_N)
+static constexpr std::initializer_list<ggml_op> sigmoid_mul_fwht_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+static constexpr std::initializer_list<ggml_op> sigmoid_mul_reshape_fwht_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+// Direct state writeback for GATED_DELTA_NET -> VIEW(new_state) -> [VIEW(state_dst) ->] CPY
+static constexpr std::initializer_list<ggml_op> gdn_state_cpy4_pattern { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
+static constexpr std::initializer_list<std::array<int, 3>> gdn_state_cpy4_edges {
+    { 1, 0, 0 }, // new_state->src[0] == gdn
+    { 3, 0, 1 }, // cpy->src[0]       == new_state
+    { 3, 1, 2 }, // cpy->src[1]       == state_dst
+};
+
+static constexpr std::initializer_list<ggml_op> gdn_state_cpy3_pattern { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_CPY };
+static constexpr std::initializer_list<std::array<int, 3>> gdn_state_cpy3_edges {
+    { 1, 0, 0 }, // new_state->src[0] == gdn
+    { 2, 0, 1 }, // cpy->src[0]       == new_state
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -742,7 +807,7 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_row
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
-static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
+static constexpr std::array<ggml_type, 10> lightning_indexer_k_types = {
     GGML_TYPE_F32,
     GGML_TYPE_F16,
     GGML_TYPE_BF16,
@@ -752,6 +817,7 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
     GGML_TYPE_Q4_1,
     GGML_TYPE_Q4_0,
     GGML_TYPE_IQ4_NL,
+    GGML_TYPE_NVFP4,
 };
 
 class vk_memory_logger;
@@ -924,6 +990,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
+    vk_pipeline pipeline_quantize_q8_1_x4_g128;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -934,6 +1001,8 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_coalesced_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_coalesced_rt4_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -1009,6 +1078,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
+    vk_pipeline pipeline_rms_norm_mul_q8_1_x4_f32;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -1061,6 +1131,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_sign_f32[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_sign_q8_1_x4_f32;
+    vk_pipeline pipeline_fwht_bin_sign_f32[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_bin_sign_q8_1_x4_f32;
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
@@ -1074,6 +1148,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_q8_1_x4_f32;
+    vk_pipeline pipeline_matmul_d4_int8_q8_128_hc_pre;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1113,6 +1190,28 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    vk_pipeline pipeline_ssm_conv_direct_f32;
+    vk_pipeline pipeline_ssm_conv_direct_silu_f32;
+    vk_pipeline pipeline_npu_int8_pack_a_d4;
+    vk_pipeline pipeline_npu_int8_pack_a_q8;
+    vk_pipeline pipeline_npu_int8_pack_b_f32;
+    vk_pipeline pipeline_npu_int8_unpack_c_f32;
+
+    struct npu_int8_vk_slot {
+        vk_buffer a;
+        vk_buffer b;
+        vk_buffer c;
+        vk_buffer scale_a;
+        vk_buffer scale_b;
+    };
+    std::vector<npu_int8_vk_slot> npu_int8_slots;
+    vk_buffer npu_int8_a_pool;
+    bool npu_int8_zerocopy = false;
+    std::unordered_map<uint64_t, vk_buffer> npu_int8_scale_a_cache;
+    vk::Semaphore npu_int8_prep_sem;
+    vk::Semaphore npu_int8_done_sem;
+    bool npu_int8_vk_ready = false;
+    uint64_t npu_int8_slot_seq = 0;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1270,6 +1369,8 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_SCALE0_BATCH 0x80
+#define MAT_VEC_FUSION_FLAGS_SCALE1_BATCH 0x100
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1448,6 +1549,8 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+    // Tensor data pointer whose xn buffer was written in packed FP16 by dsv4_hc_post_rms for hc_up_pre_gated.
+    const void * hc_xn_f16_data {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
@@ -1511,6 +1614,25 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_post_gate_rms {};
+    bool fused_hc_up_pre {};
+
+    struct vk_npu_pending_job {
+        uint64_t job_id = 0;
+        int      slot = 0;
+        uint32_t M_npu = 0;
+        uint32_t N_npu = 0;
+        uint32_t K = 0;
+        uint32_t tm_core = 64;
+        bool     cpu_unpack = false;
+        vk_buffer scale_a_buf = nullptr;
+        ggml_tensor * dst = nullptr;
+    };
+    std::vector<vk_npu_pending_job> pending_npu_jobs;
+    bool fused_gdn_state_cpy {};
+    uint8_t fused_mul_fwht {}; // 0=none, 1=MUL_FWHT, 2=GLU_MUL_FWHT, 3=SIGMOID_MUL_FWHT, 4=SIGMOID_MUL_RESHAPE_FWHT
+    bool fused_mul_fwht_skip_f32 {};
+    bool fused_concat_ssm_conv {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

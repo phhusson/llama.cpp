@@ -8,6 +8,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#if RMS_NORM_Q8_1_FUSION
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 layout (constant_id = 3) const int BLOCK_SIZE = 512;
 // false: loop with a runtime count instead of instantiating rms_norm() for fixed counts
@@ -50,6 +57,10 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 #elif RMS_NORM_SET_ROWS_FUSION
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
+
+#elif RMS_NORM_Q8_1_FUSION
+
+layout (binding = 3) writeonly buffer Q8 {block_q8_1_x4 data_q8[];};
 
 #endif
 
@@ -98,6 +109,26 @@ void rms_norm(uint num_iters) {
                 // The min clamp is a workaround for an Nvidia compiler bug
                 const FLOAT_TYPE xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + min(col, ncols - 1)]));
                 sum += xi * xi;
+            }
+#elif RMS_NORM_Q8_1_FUSION
+            FLOAT_TYPE xi_reg[8];
+            if (num_iters <= 8) {
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    FLOAT_TYPE xi = FLOAT_TYPE(0);
+                    if (col < ncols) {
+                        xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                    }
+                    xi_reg[idx] = xi;
+                    sum += xi * xi;
+                }
+            } else {
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    FLOAT_TYPE xi = FLOAT_TYPE(0);
+                    if (col < ncols) {
+                        xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                    }
+                    sum += xi * xi;
+                }
             }
 #else
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
@@ -153,6 +184,38 @@ void rms_norm(uint num_iters) {
                     value *= FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
                 }
                 data_d[d_offset + col] = D_TYPE(value);
+            }
+#elif RMS_NORM_Q8_1_FUSION
+            // Caller guarantees ncols >= 512, ncols % 128 == 0, ncols == p.ne10, do_multiply == true, subgroupSize >= 32
+            const uint elem_base = ((samp * nchannels + channel) * nrows + row) * ncols;
+            const uint lane = gl_SubgroupInvocationID;
+            const uint base_lane = lane & ~3u;
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                if (col >= ncols) {
+                    continue;
+                }
+                const FLOAT_TYPE xi = (num_iters <= 8) ? xi_reg[idx] : FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                const float value = float(scale * xi * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + col])));
+                data_d[d_offset + col] = FLOAT_TO_D(FLOAT_TYPE(value));
+
+                const float amax = subgroupClusteredMax(abs(value), 32);
+                const float d = amax / 127.0f;
+                const float d_inv = d != 0.0f ? 1.0f / d : 0.0f;
+                const float qf = round(value * d_inv);
+
+                const int qi = int(qf) & 0xFF;
+                const uint q0 = uint(subgroupShuffle(qi, base_lane + 0u));
+                const uint q1 = uint(subgroupShuffle(qi, base_lane + 1u));
+                const uint q2 = uint(subgroupShuffle(qi, base_lane + 2u));
+                const uint q3 = uint(subgroupShuffle(qi, base_lane + 3u));
+                const uint ib = (elem_base + col) >> 5;
+                if ((lane & 3u) == 0u) {
+                    data_q8[ib >> 2].qs[(ib & 3u) * 8u + ((col & 31u) >> 2)] = int32_t(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+                }
+                const float qsum = subgroupClusteredAdd(qf, 32);
+                if ((lane & 31u) == 0u) {
+                    data_q8[ib >> 2].ds[ib & 3u] = f16vec2(vec2(d, qsum * d));
+                }
             }
 #else
             if (do_multiply) {

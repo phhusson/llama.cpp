@@ -38,6 +38,12 @@ struct Stats {
     std::vector<int64_t> counts;
 };
 
+struct HessStats {
+    uint32_t            dim   = 0;
+    uint64_t            count = 0;
+    std::vector<double> mat; // dim * dim symmetric X^T X
+};
+
 struct tensor_statistics {
     std::string tensor;
     bool legacy = true;
@@ -72,12 +78,14 @@ public:
     bool collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data);
     void save_imatrix_legacy(int32_t ncall = -1) const;
     void save_imatrix(int32_t n_chunk = -1) const;
+    void save_hessians() const;
     bool load_imatrix(const char * file_name);
     const std::unordered_map<std::string, Stats> & get_mstats() const { return m_stats; }
     void set_n_layer_nextn(int32_t n_layer_nextn) { m_n_layer_nextn = n_layer_nextn; }
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
 private:
-    std::unordered_map<std::string, Stats>  m_stats;
+    std::unordered_map<std::string, Stats>     m_stats;
+    std::unordered_map<std::string, HessStats> m_hess;
     common_params                           m_params;
     std::mutex                              m_mutex;
     std::vector<std::string>                m_datasets;
@@ -671,6 +679,41 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             }
         }
 
+        // Optional full activation Hessian accumulation (GGML_IMATRIX_SAVE_HESSIANS=/path/to/hess.bin)
+        static const char * hess_path_env = std::getenv("GGML_IMATRIX_SAVE_HESSIANS");
+        if (hess_path_env && *hess_path_env && ne0 <= 4096 &&
+            (wname.find("ffn_down_exps") != std::string::npos ||
+             wname.find("ffn_gate_exps") != std::string::npos ||
+             wname.find("ffn_gate_up_exps") != std::string::npos)) {
+            auto & hs = m_hess[wname];
+            if (hs.mat.empty()) {
+                hs.dim = (uint32_t) ne0;
+                hs.mat.assign((size_t) ne0 * (size_t) ne0, 0.0);
+            }
+            const int64_t n_r = src1->ne[1] * n_tokens;
+            const unsigned n_thr = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr);
+            for (unsigned th = 0; th < n_thr; ++th) {
+                workers.emplace_back([&, th]() {
+                    for (int64_t i = th; i < ne0; i += n_thr) {
+                        double * row_h = hs.mat.data() + (size_t) i * (size_t) ne0;
+                        for (int64_t row = 0; row < n_tokens; ++row) {
+                            for (int64_t i11 = 0; i11 < src1->ne[1]; ++i11) {
+                                const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);
+                                const double xi = (double) x[i];
+                                for (int64_t j = i; j < ne0; ++j) {
+                                    row_h[j] += xi * (double) x[j];
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto & w : workers) w.join();
+            hs.count += (uint64_t) n_r;
+        }
+
         for (int64_t ex = 0; ex < n_as; ++ex) {
             const int32_t n_chunk = rows_to_chunks(e.counts[ex], chunk_size);
             if (n_chunk > m_last_chunk) {
@@ -737,6 +780,44 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         if (!all_finite(e.values.data(), e.values.size())) {
             LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
             exit(1);
+        }
+
+        // Optional dense attention/SSM Hessian accumulation (GGML_IMATRIX_SAVE_HESSIANS)
+        static const char * hess_path_env_dense = std::getenv("GGML_IMATRIX_SAVE_HESSIANS");
+        if (hess_path_env_dense && *hess_path_env_dense && ne0 <= 4096 &&
+            (wname.find("attn_qkv_gate") != std::string::npos ||
+             wname.find("ssm_out")       != std::string::npos ||
+             wname.find("attn_output")   != std::string::npos ||
+             wname.find("attn_q.weight") != std::string::npos)) {
+            auto & hs = m_hess[wname];
+            if (hs.mat.empty()) {
+                hs.dim = (uint32_t) ne0;
+                hs.mat.assign((size_t) ne0 * (size_t) ne0, 0.0);
+            }
+            const int64_t n_rows = src1->ne[1];
+            const unsigned n_thr = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr);
+            for (unsigned th = 0; th < n_thr; ++th) {
+                workers.emplace_back([&, th]() {
+                    for (int64_t i = th; i < ne0; i += n_thr) {
+                        double * row_h = hs.mat.data() + (size_t) i * (size_t) ne0;
+                        for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+                            for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
+                                for (int64_t row = 0; row < n_rows; ++row) {
+                                    const float * x = (const float *) (data + row * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3]);
+                                    const double xi = (double) x[i];
+                                    for (int64_t j = i; j < ne0; ++j) {
+                                        row_h[j] += xi * (double) x[j];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto & w : workers) w.join();
+            hs.count += (uint64_t) (n_rows * src1->ne[2] * src1->ne[3]);
         }
         // only 1 count in practice, except when a tensor is used for both MUL_MAT_ID and MUL_MAT
         for (size_t i = 0; i < e.counts.size(); ++i) {
@@ -1052,6 +1133,45 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
 
     gguf_free(ctx_gguf);
     ggml_free(ctx);
+}
+
+void IMatrixCollector::save_hessians() const {
+    const char * path = std::getenv("GGML_IMATRIX_SAVE_HESSIANS");
+    if (!path || !*path || m_hess.empty()) {
+        return;
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        LOG_ERR("%s: failed to open %s for writing\n", __func__, path);
+        return;
+    }
+    const char magic[4] = {'H', 'E', 'S', 'S'};
+    const uint32_t ver = 1;
+    const uint32_t n_entries = (uint32_t) m_hess.size();
+    out.write(magic, 4);
+    out.write((const char *) &ver, sizeof(ver));
+    out.write((const char *) &n_entries, sizeof(n_entries));
+    std::vector<float> buf;
+    for (const auto & kv : m_hess) {
+        const std::string & name = kv.first;
+        const HessStats   & hs   = kv.second;
+        const uint32_t nlen = (uint32_t) name.size();
+        out.write((const char *) &nlen, sizeof(nlen));
+        out.write(name.data(), nlen);
+        out.write((const char *) &hs.dim, sizeof(hs.dim));
+        out.write((const char *) &hs.count, sizeof(hs.count));
+        const size_t d = hs.dim;
+        buf.resize(d * d);
+        for (size_t i = 0; i < d; ++i) {
+            for (size_t j = i; j < d; ++j) {
+                const float v = (float) hs.mat[i * d + j];
+                buf[i * d + j] = v;
+                buf[j * d + i] = v;
+            }
+        }
+        out.write((const char *) buf.data(), buf.size() * sizeof(float));
+    }
+    LOG_INF("%s: saved %u real activation Hessians to %s\n", __func__, n_entries, path);
 }
 
 bool IMatrixCollector::load_imatrix(const char * file_name) {
@@ -1896,6 +2016,7 @@ int main(int argc, char ** argv) {
         }
 
         g_collector.save_imatrix();
+    g_collector.save_hessians();
 
         return 0;
     }
@@ -2038,6 +2159,7 @@ int main(int argc, char ** argv) {
     if (!compute_imatrix(ctx, params, n_ctx, nextn.get())) { return 1; }
 
     g_collector.save_imatrix();
+    g_collector.save_hessians();
 
     LOG("\n");
     llama_perf_context_print(ctx);

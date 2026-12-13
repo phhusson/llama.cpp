@@ -195,6 +195,17 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // returns the number of elements written or 0 on error
 LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
 
+// retrieves rows [row0, row0 + n_rows) of the LM head (output, or tok_embd if tied) in F32 format
+// returns the number of elements written or 0 on error
+LLAMA_API uint32_t llama_model_get_output_rows_range(const struct llama_model * model, int64_t row0, int64_t n_rows, float * out);
+
+// retrieves specific rows of the LM head (output, or tok_embd if tied) in F32 format
+// returns the number of elements written or 0 on error
+LLAMA_API uint32_t llama_model_get_output_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
+
+// sets candidate token IDs for the GPU 16-row shortlist LM head in MTP reranking (GGML_DFLASH2_MTP_RERANK)
+LLAMA_API void llama_mtp_set_shortlist(const llama_token * tokens, int32_t n_tokens);
+
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 

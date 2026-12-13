@@ -152,25 +152,55 @@ void main() {
 
     FLOAT_TYPE sum_sq = 0;
 
-    [[unroll]] for (uint i = 0; i < num_iter; ++i) {
-        if (idx >= ne) {
-            continue;
+    if ((p.rms_partials & 2u) != 0u) {
+        // Fast path: all inputs and destination are contiguous same-shape tensors (zero div/mod/stride math)
+        [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+            if (idx < ne) {
+                FLOAT_TYPE sum = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < num_srcs; ++s) {
+                    sum += load_a(s, idx);
+                }
+                sum_sq += sum * sum;
+                store_d(num_srcs, idx, sum);
+            }
+            idx += num_threads;
         }
-        uint i00, i01, i02, i03;
-        get_indices(idx, i00, i01, i02, i03, p.ne20, p.ne21, p.ne22, p.ne23);
-
-        FLOAT_TYPE sum = FLOAT_TYPE(0);
-        [[unroll]] for (uint s = 0; s < num_srcs; ++s) {
-            sum += load_a(s, src_idx(s, i00, i01, i02, i03));
+    } else if ((p.rms_partials & 4u) != 0u) {
+        // Fast 2D strided path (ne22 == 1, ne23 == 1, all nb[s][0] == 1)
+        [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+            if (idx < ne) {
+                const uint i01 = idx / p.ne20;
+                const uint i00 = idx - i01 * p.ne20;
+                FLOAT_TYPE sum = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < num_srcs; ++s) {
+                    sum += load_a(s, i01 * p.nb[s][1] + i00);
+                }
+                sum_sq += sum * sum;
+                store_d(num_srcs, i01 * p.nb[num_srcs][1] + i00, sum);
+            }
+            idx += num_threads;
         }
-        sum_sq += sum*sum;
-        store_d(num_srcs, dst_idx(i00, i01, i02, i03), sum);
+    } else {
+        [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+            if (idx >= ne) {
+                continue;
+            }
+            uint i00, i01, i02, i03;
+            get_indices(idx, i00, i01, i02, i03, p.ne20, p.ne21, p.ne22, p.ne23);
 
-        idx += num_threads;
+            FLOAT_TYPE sum = FLOAT_TYPE(0);
+            [[unroll]] for (uint s = 0; s < num_srcs; ++s) {
+                sum += load_a(s, src_idx(s, i00, i01, i02, i03));
+            }
+            sum_sq += sum*sum;
+            store_d(num_srcs, dst_idx(i00, i01, i02, i03), sum);
+
+            idx += num_threads;
+        }
     }
 
 #if ADD_RMS
-    if (p.rms_partials != 0) {
+    if ((p.rms_partials & 1u) != 0u) {
         // reduce the sum within each subgroup, then across subgroups
         const uint NumSubgroups = num_threads / gl_SubgroupSize;
         sum_sq = subgroupAdd(sum_sq);

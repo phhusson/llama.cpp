@@ -133,7 +133,13 @@ void main() {
                     uint32_t d = dbase * 4 + dvec;
                     FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
                     if (d < HSK / 4 && i * Br + r < N) {
-                        val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                        if (GQA_TOK > 1) {
+                            if (row_valid(r)) {
+                                val = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
+                            }
+                        } else {
+                            val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                        }
                     }
                     Psh[r * qchunk_stride + dvec] = val;
                 }
@@ -238,6 +244,13 @@ void main() {
 
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; j += j_step) {
+        if (USE_SPARSE) {
+            // Compacted sparse list is dense valid indices followed by -1 padding; exit on first -1 block.
+            uint32_t first_col;
+            if (!fa_kv_index(j * Bc, first_col)) {
+                break;
+            }
+        }
 
         [[unroll]] for (uint32_t idx = 0; idx < mask_cache.length(); ++idx) {
             mask_cache[idx] = f16vec4(0);
@@ -285,11 +298,18 @@ void main() {
                                 m = f16vec4(0.0);
                                 max_mask = 0.0;
                             } else if (GQA_TOK > 1) {
-                                m = f16vec4(data_m[fold_m_offset[0] + (j * Bc + c)],
-                                            data_m[fold_m_offset[1] + (j * Bc + c)],
-                                            data_m[fold_m_offset[2] + (j * Bc + c)],
-                                            data_m[fold_m_offset[3] + (j * Bc + c)]);
-                                max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
+                                const uint32_t col = USE_SPARSE ? mcol : (j * Bc + c);
+                                if (USE_SPARSE && (p.gqa_ratio & 3u) == 0u) {
+                                    const float16_t mv = data_m[fold_m_offset[0] + col];
+                                    m = f16vec4(mv);
+                                    max_mask = max(max_mask, float(mv));
+                                } else {
+                                    m = f16vec4(data_m[fold_m_offset[0] + col],
+                                                data_m[fold_m_offset[1] + col],
+                                                data_m[fold_m_offset[2] + col],
+                                                data_m[fold_m_offset[3] + col]);
+                                    max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
+                                }
                             } else if (USE_SPARSE) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
                                 FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + mcol]);

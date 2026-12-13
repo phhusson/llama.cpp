@@ -115,6 +115,9 @@ struct vk_mat_mat_id_push_constants {
     uint32_t stride_scale = 0;
     uint32_t stride_scale_expert = 0;
     uint32_t a_index_size = 0;
+    uint32_t scale_nb1 = 0;
+    uint32_t scale_nb2 = 0;
+    uint32_t has_scale = 0;
 };
 
 struct vk_quantize_fp8_push_constants {
@@ -240,6 +243,21 @@ struct vk_op_fwht_push_constants {
     float scale;
 };
 
+struct vk_op_fwht_sign_push_constants {
+    uint32_t n_rows;
+    uint32_t src_offset;
+    uint32_t dst_offset;
+    float scale;
+    uint32_t sign_offset;
+    uint32_t sign_mask;
+    uint32_t flags;         // bit 0: write_f32, bit 1: use_g128, bit 2: skip_qsum, bit 3: bin_op (0=swiglu, 1=sigmoid_mul)
+    uint32_t src_b_offset;
+    uint32_t f32_row_start;
+    uint32_t q8_row_end;
+    uint32_t b_tok_stride;
+    uint32_t b_tok_shift;
+};
+
 struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_tokens;
 
@@ -270,6 +288,16 @@ struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t d_offset;
 
     float scale;
+};
+
+struct vk_op_dsv4_hc_post_rms_push_constants {
+    uint32_t n_tokens;
+    uint32_t nbp0;
+    uint32_t nbp1;
+    uint32_t p_offset;
+    float    gate_scale_out;
+    float    eps;
+    uint32_t q8_g128;
 };
 
 struct vk_op_dsv4_hc_post_push_constants {
@@ -894,6 +922,29 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;
+    uint32_t x_nb1, x_nb2;
+};
+
+struct vk_op_npu_int8_pack_a_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t tm_core;
+    uint32_t n_tk;
+};
+
+struct vk_op_npu_int8_pack_b_push_constants {
+    uint32_t N_npu;
+    uint32_t K;
+    uint32_t n_offset;
+    uint32_t stride_b;
+};
+
+struct vk_op_npu_int8_unpack_c_push_constants {
+    uint32_t M;
+    uint32_t N_npu;
+    uint32_t tm_core;
+    uint32_t n_offset;
+    uint32_t stride_d;
 };
 
 struct vk_op_conv2d_push_constants {
@@ -1067,6 +1118,7 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t nbm2;
     uint32_t nbm3;
     uint32_t n_kv_max;
+    uint32_t group_tok;
 };
 
 template <typename T> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, T &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {

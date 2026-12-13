@@ -106,6 +106,10 @@
 #include "ggml-fakenpu.h"
 #endif
 
+#ifdef GGML_USE_AMDXDNA
+#include "ggml-amdxdna.h"
+#endif
+
 namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
@@ -198,6 +202,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_FAKENPU
         register_backend(ggml_backend_fakenpu_reg());
+#endif
+#ifdef GGML_USE_AMDXDNA
+        register_backend(ggml_backend_amdxdna_reg());
 #endif
     }
 
@@ -621,6 +628,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("openvino", silent, dir_path);
     ggml_backend_load_best("ane", silent, dir_path);
     ggml_backend_load_best("rocket", silent, dir_path);
+    ggml_backend_load_best("amdxdna", silent, dir_path);
     ggml_backend_load_best("fakenpu", silent, dir_path);
     ggml_backend_load_best("cpu",      silent, dir_path);
     // check the environment variable GGML_BACKEND_PATH to load an out-of-tree backend

@@ -1,0 +1,17 @@
+if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT GGML_DMABUF OR NOT GGML_DMABUF_HAVE_DMA_BUF OR NOT GGML_DMABUF_HAVE_DMA_HEAP)
+    message(FATAL_ERROR "AMDXDNA requires Linux and GGML_DMABUF=ON")
+endif()
+
+find_path(XRT_INCLUDE_DIR xrt/xrt_device.h HINTS /opt/xilinx/xrt/include REQUIRED)
+find_library(XRT_COREUTIL_LIBRARY xrt_coreutil HINTS /opt/xilinx/xrt/lib REQUIRED)
+find_path(AMDXDNA_JSON_INCLUDE_DIR nlohmann/json.hpp HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor" REQUIRED)
+
+find_package(Vulkan REQUIRED)
+find_package(OpenMP)
+ggml_add_backend_library(ggml-amdxdna ggml-amdxdna.cpp ggml-amdxdna-q2.cpp ggml-amdxdna-modmac.cpp ggml-amdxdna-modmac-async.cpp)
+target_include_directories(ggml-amdxdna SYSTEM PRIVATE ${XRT_INCLUDE_DIR} ${AMDXDNA_JSON_INCLUDE_DIR})
+target_link_libraries(ggml-amdxdna PRIVATE ${XRT_COREUTIL_LIBRARY} ${CMAKE_DL_LIBS} Vulkan::Vulkan)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(ggml-amdxdna PRIVATE OpenMP::OpenMP_CXX)
+endif()
+target_compile_features(ggml-amdxdna PRIVATE cxx_std_17)

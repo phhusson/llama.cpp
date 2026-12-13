@@ -286,6 +286,70 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_NVFP4)
+uint fp32_to_ue4m3(float x) {
+    if (!(x > 0.0)) {
+        return 0u;
+    }
+    x = min(x, 448.0);
+    const uint bits = floatBitsToUint(x);
+    int fp32_exp  = int((bits >> 23) & 0xFFu) - 127;
+    int fp32_man  = int((bits >> 20) & 0x7u);
+    int ue4m3_exp = fp32_exp + 7;
+    if (ue4m3_exp <= 0) {
+        int man = int(x * 512.0 + 0.5);
+        return uint(clamp(man, 0, 7));
+    }
+    if (ue4m3_exp >= 15) {
+        return 0x7Eu;
+    }
+    int round_bit = int((bits >> 19) & 1u);
+    int ue4m3_man = fp32_man + round_bit;
+    if (ue4m3_man > 7) {
+        ue4m3_man = 0;
+        ue4m3_exp++;
+        if (ue4m3_exp >= 15) {
+            return 0x7Eu;
+        }
+    }
+    return uint((ue4m3_exp << 3) | ue4m3_man);
+}
+
+uint quantize_nvfp4_val(float x, float d) {
+    const float ax = abs(x);
+    if (ax <= 0.5 * d) {
+        return 0u;
+    }
+    uint mag = (ax <= 1.5 * d) ? 1u :
+               (ax <= 2.5 * d) ? 2u :
+               (ax <= 3.5 * d) ? 3u :
+               (ax <= 5.0 * d) ? 4u :
+               (ax <= 7.0 * d) ? 5u :
+               (ax <= 10.0 * d) ? 6u : 7u;
+    return (x < 0.0) ? (mag | 8u) : mag;
+}
+
+void quantize(uint dst_idx, uint src_idx)
+{
+    [[unroll]] for (int s = 0; s < 4; ++s) {
+        const uint sb = src_idx + uint(s * 16);
+        float amax = 0.0;
+        [[unroll]] for (int j = 0; j < 16; ++j) {
+            amax = max(amax, abs(float(data_s[sb + uint(j)])));
+        }
+        const uint ue = fp32_to_ue4m3(amax / 6.0);
+        data_q[dst_idx].d[s] = uint8_t(ue);
+        const float d = ue4m3_fp32_lut[ue] * 0.5;
+
+        [[unroll]] for (int j = 0; j < 8; ++j) {
+            const uint x0 = quantize_nvfp4_val(float(data_s[sb + uint(j)]), d);
+            const uint x1 = quantize_nvfp4_val(float(data_s[sb + uint(8 + j)]), d);
+            data_q[dst_idx].qs[s * 8 + j] = uint8_t(x0 | (x1 << 4));
+        }
+    }
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 void quantize(uint dst_idx, uint src_idx)
 {
