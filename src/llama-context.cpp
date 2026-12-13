@@ -38,8 +38,12 @@ static void llama_verify_hadamard_graph(
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
         if (moe_cache != nullptr) {
+            auto t_dev = t;
+            if (moe_cache->get_hadamard(w, t_dev.rot, t_dev.signs)) {
+                forward[w] = t_dev;
+            }
             for (const ggml_tensor * cached : moe_cache->get_experts_all(w)) {
-                forward.emplace(cached, t);
+                forward.emplace(cached, t_dev);
             }
         }
     }
@@ -402,6 +406,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_sticky    = params.moe_cache_sticky;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -662,7 +667,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_sticky);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -3474,6 +3479,8 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    } else if (moe_cache) {
+        moe_cache->post_compute(gf);
     }
 
     // stop polling while the other backends wrap up
@@ -4858,6 +4865,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.moe_cache_sticky            =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -1858,14 +1858,19 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         return cur;
     }
     const auto & t = it->second;
-    if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
+    ggml_tensor * rot   = t.rot;
+    ggml_tensor * signs = t.signs;
+    if (moe_cache != nullptr) {
+        moe_cache->get_hadamard(w, rot, signs);
+    }
+    if (ggml_tensor * x = res->get_hdmd_input(cur, rot)) {
         return x;
     }
     if (t.perm_rep <= 1 && cur->op == GGML_OP_RESHAPE && cur->src[0] &&
         cur->ne[0] == cur->src[0]->ne[0] && ggml_is_contiguous(cur)) {
-        if (ggml_tensor * base = res->get_hdmd_input(cur->src[0], t.rot)) {
+        if (ggml_tensor * base = res->get_hdmd_input(cur->src[0], rot)) {
             ggml_tensor * reshaped = ggml_reshape_4d(ctx0, base, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
-            res->set_hdmd_input(cur, t.rot, reshaped);
+            res->set_hdmd_input(cur, rot, reshaped);
             return reshaped;
         }
     }
@@ -1878,11 +1883,11 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));
         x = ggml_reshape_4d(ctx0, x, t.perm_hd*t.perm_nk*t.perm_rep, ne1, ne2, ne3);
     }
-    if (t.signs) {
-        x = ggml_mul(ctx0, x, t.signs);
+    if (signs) {
+        x = ggml_mul(ctx0, x, signs);
     }
-    x = llama_mul_mat_hadamard(ctx0, x, t.rot);
-    res->set_hdmd_input(cur, t.rot, x);
+    x = llama_mul_mat_hadamard(ctx0, x, rot);
+    res->set_hdmd_input(cur, rot, x);
     return x;
 }
 
@@ -2488,6 +2493,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(logits, "ffn_moe_logits_biased", il);
     }
 
+    // Sticky MoE cache: capture unmasked router logits for vote-EMA promotion,
+    // and mask out uncached experts so top-k selection guarantees 100% cache hits.
+    ggml_tensor * raw_logits = logits;
+    ggml_tensor * sticky_mask = (moe_cache == nullptr || selected_experts_in != nullptr) ? nullptr :
+        moe_cache->get_sticky_mask(il, n_tokens, n_expert_used);
+    const bool sticky_mask_before_softmax =
+        sticky_mask != nullptr &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX &&
+        exp_probs_b == nullptr &&
+        hparams.n_expert_groups <= 1 &&
+        arch != LLM_ARCH_LLAMA4 &&
+        arch != LLM_ARCH_GROVEMOE;
+    if (sticky_mask_before_softmax) {
+        logits = ggml_add(ctx0, logits, sticky_mask);
+        cb(logits, "ffn_moe_logits_sticky", il);
+    }
+
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
@@ -2553,6 +2575,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups); // [n_exp_per_group, n_expert_groups, n_tokens]
         selection_probs = ggml_reshape_2d(ctx0, selection_probs, n_expert, n_tokens); // [n_expert, n_tokens]
         cb(selection_probs, "ffn_moe_probs_masked", il);
+    }
+
+    if (sticky_mask != nullptr && !sticky_mask_before_softmax) {
+        selection_probs = ggml_add(ctx0, selection_probs, sticky_mask);
+        cb(selection_probs, "ffn_moe_probs_sticky", il);
     }
 
     // select experts
@@ -2697,7 +2724,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts, raw_logits);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

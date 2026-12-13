@@ -2829,6 +2829,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-cache-sticky"},
+        "sticky MoE cache: restrict routing to cached experts (zero synchronous SSD stalls) and asynchronously promote high-vote uncached experts (requires --moe-cache-mib)",
+        [](common_params & params) {
+            params.moe_cache_sticky = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_STICKY"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

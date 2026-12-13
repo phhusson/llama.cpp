@@ -54,12 +54,16 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // sticky enables sticky masked-routing mode (zero synchronous SSD stalls + background vote-EMA promotion)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool sticky = false);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
+
+    // device-resident F32 [n_expert, 1] additive router mask (0.0 for cached, -1e30 for uncached) when sticky mode is active for layer il, nullptr otherwise
+    ggml_tensor * get_sticky_mask(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
@@ -72,11 +76,15 @@ public:
     // unlike weights, the banks in a compute buffer do not keep the matmul on their device
     void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const;
 
+    // device-resident Hadamard (rot, signs) copies for a cached host expert weight w (avoids CPU splits)
+    bool get_hadamard(const ggml_tensor * w, ggml_tensor * & rot, ggml_tensor * & signs) const;
+
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
-    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    //    raw_logits (optional, [n_expert, n_tokens] F32) is the unmasked router output used by sticky vote-EMA promotion
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * raw_logits = nullptr) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
@@ -99,6 +107,11 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+
+    // post-compute hook for sticky MoE mode: single batched readback of unmasked router logits,
+    // vote-EMA / use-EMA update, ready promotion commit into device banks + mask/slot_map update,
+    // and async background enqueue (zero per-layer graph splits)
+    void post_compute(ggml_cgraph * gf);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
