@@ -299,8 +299,10 @@ struct common_params_sampling {
 
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
-    int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
-    std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
+    int32_t                   reasoning_budget_tokens     = -1;     // -1 = disabled, >= 0 = hard token budget
+    int32_t                   reasoning_budget_soft       = -1;     // -1 = disabled, >= 0 = token count where soft end-tag logit ramp begins
+    float                     reasoning_budget_soft_slope = 0.002f; // logit boost added per reasoning token past reasoning_budget_soft
+    std::vector<llama_token>  reasoning_budget_start;               // start tag token sequence
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted

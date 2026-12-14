@@ -392,6 +392,8 @@ struct server_chat_params {
     bool allow_video;
     bool enable_thinking = true;
     int  reasoning_budget = -1;
+    int  reasoning_budget_soft = -1;
+    float reasoning_budget_soft_slope = 0.002f;
     std::string reasoning_budget_message;
     std::string media_path;
     bool media_allow_private_urls = false;

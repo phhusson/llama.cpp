@@ -1741,9 +1741,16 @@ json oaicompat_chat_params_parse(
         if (reasoning_budget == -1) {
             reasoning_budget = opt.reasoning_budget;
         }
+        int reasoning_budget_soft = json_value(body, "reasoning_budget_soft", -1);
+        if (reasoning_budget_soft == -1) {
+            reasoning_budget_soft = opt.reasoning_budget_soft;
+        }
+        float reasoning_budget_soft_slope = json_value(body, "reasoning_budget_soft_slope", opt.reasoning_budget_soft_slope);
 
         if (!out_session.thinking_end_tags().empty()) {
             llama_params["reasoning_budget_tokens"] = reasoning_budget;
+            llama_params["reasoning_budget_soft"] = reasoning_budget_soft;
+            llama_params["reasoning_budget_soft_slope"] = reasoning_budget_soft_slope;
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
             llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);

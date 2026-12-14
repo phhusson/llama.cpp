@@ -32,6 +32,8 @@ enum common_reasoning_budget_state {
 //   forced_tokens  - token sequence forced when budget expires
 //   budget         - max tokens allowed in the reasoning block
 //   initial_state  - initial state
+//   soft_start     - reasoning token count where soft end-tag logit ramp begins (-1 = disabled)
+//   soft_slope     - logit boost added per token past soft_start to end-tag start token(s)
 //
 struct llama_sampler * common_reasoning_budget_init(
         const struct llama_vocab        * vocab,
@@ -39,7 +41,9 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
+        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE,
+        int32_t                           soft_start = -1,
+        float                             soft_slope = 0.0f);
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 

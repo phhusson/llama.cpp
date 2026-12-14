@@ -3872,6 +3872,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--reasoning-budget-soft"}, "N",
+        "soft reasoning token threshold where linear logit ramping on the end-of-thinking tag begins (-1 = disabled, default: -1)",
+        [](common_params & params, int value) {
+            if (value < -1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_soft = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT"));
+    add_opt(common_arg(
+        {"--reasoning-budget-soft-slope"}, "F",
+        string_format("logit boost added to the end-of-thinking tag per reasoning token past --reasoning-budget-soft (default: %.4f)", (double) params.sampling.reasoning_budget_soft_slope),
+        [](common_params & params, const std::string & value) {
+            const float slope = std::stof(value);
+            if (!std::isfinite(slope) || slope < 0.0f) {
+                throw std::invalid_argument("reasoning-budget-soft-slope must be finite and >= 0");
+            }
+            params.sampling.reasoning_budget_soft_slope = slope;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT_SLOPE"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {

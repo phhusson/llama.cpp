@@ -356,6 +356,14 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));
 
+    add((new field_num("reasoning_budget_soft", params.sampling.reasoning_budget_soft))
+        ->set_hard_limits(-1, INT32_MAX)
+        ->set_desc("Soft reasoning token threshold where linear logit ramping on the end-of-thinking tag begins (-1 = disabled)"));
+
+    add((new field_num("reasoning_budget_soft_slope", params.sampling.reasoning_budget_soft_slope))
+        ->set_hard_limits(0.0f, 100.0f)
+        ->set_desc("Logit boost added to the end-of-thinking tag per reasoning token past reasoning_budget_soft"));
+
     add((new field_str("reasoning_budget_start_tag"))
         ->set_desc("Token string marking the start of the reasoning budget section")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
@@ -521,8 +529,9 @@ task_params eval_llama_cmpl_schema(
     // debugging
     {
         auto budget = params.sampling.reasoning_budget_tokens;
-        SRV_DBG("reasoning budget: tokens=%d, generation_prompt='%s', start=%zu toks, end=%zu seqs, forced=%zu toks\n",
-                budget, params.sampling.generation_prompt.c_str(),
+        SRV_DBG("reasoning budget: tokens=%d, soft=%d (slope=%.4f), generation_prompt='%s', start=%zu toks, end=%zu seqs, forced=%zu toks\n",
+                budget, params.sampling.reasoning_budget_soft, (double) params.sampling.reasoning_budget_soft_slope,
+                params.sampling.generation_prompt.c_str(),
                 params.sampling.reasoning_budget_start.size(),
                 params.sampling.reasoning_budget_end.size(),
                 params.sampling.reasoning_budget_forced.size());

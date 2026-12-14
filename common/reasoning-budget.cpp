@@ -6,6 +6,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -59,9 +60,14 @@ struct common_reasoning_budget_ctx {
     token_matcher start_matcher;
     token_matcher end_matcher;
     llama_tokens forced_tokens;
+    llama_tokens soft_end_tokens; // unique first token of each end sequence (boosted during soft ramp)
 
-    int32_t budget;           // maximum tokens in reasoning block
+    int32_t budget;           // maximum tokens in reasoning block (INT_MAX = unrestricted hard cap)
     int32_t remaining;        // tokens remaining in budget
+    int32_t used;             // tokens emitted in current reasoning block
+    int32_t soft_start;       // reasoning token count where soft end-tag logit ramp starts (-1 = disabled)
+    float   soft_slope;       // logit boost added per token past soft_start
+    bool    last_utf8_complete;
 
     common_reasoning_budget_state state;
 
@@ -84,7 +90,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
-                COM_TRC("activated, budget=%d tokens\n", ctx->budget);
+                ctx->used = 0;
+                ctx->last_utf8_complete = true;
+                COM_TRC("activated, budget=%d tokens, soft_start=%d, soft_slope=%.5f\n",
+                        ctx->budget, ctx->soft_start, (double) ctx->soft_slope);
 
                 if (ctx->remaining <= 0) {
                     ctx->state = REASONING_BUDGET_FORCING;
@@ -110,6 +119,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 const std::string piece = common_token_to_piece(ctx->vocab, token, false);
                 utf8_complete = common_utf8_is_complete(piece);
             }
+            ctx->last_utf8_complete = utf8_complete;
 
             if (ctx->state == REASONING_BUDGET_WAITING_UTF8) {
                 if (utf8_complete) {
@@ -119,17 +129,20 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                     COM_TRC("%s", "UTF-8 complete, now forcing end sequence\n");
                 }
             } else if (ctx->state == REASONING_BUDGET_COUNTING) {
-                ctx->remaining--;
-                if (ctx->remaining <= 0) {
-                    if (utf8_complete) {
-                        ctx->state = REASONING_BUDGET_FORCING;
-                        ctx->force_pos = 0;
-                        ctx->end_matcher.reset();
-                        COM_TRC("%s", "budget exhausted, forcing end sequence\n");
-                    } else {
-                        ctx->state = REASONING_BUDGET_WAITING_UTF8;
-                        ctx->end_matcher.reset();
-                        COM_TRC("%s", "budget exhausted, waiting for UTF-8 completion\n");
+                ctx->used++;
+                if (ctx->budget != INT_MAX) {
+                    ctx->remaining--;
+                    if (ctx->remaining <= 0) {
+                        if (utf8_complete) {
+                            ctx->state = REASONING_BUDGET_FORCING;
+                            ctx->force_pos = 0;
+                            ctx->end_matcher.reset();
+                            COM_TRC("%s", "budget exhausted, forcing end sequence\n");
+                        } else {
+                            ctx->state = REASONING_BUDGET_WAITING_UTF8;
+                            ctx->end_matcher.reset();
+                            COM_TRC("%s", "budget exhausted, waiting for UTF-8 completion\n");
+                        }
                     }
                 }
             }
@@ -154,6 +167,8 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
+                ctx->used = 0;
+                ctx->last_utf8_complete = true;
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
@@ -170,6 +185,33 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->state == REASONING_BUDGET_COUNTING) {
+        if (ctx->soft_start >= 0 && ctx->soft_slope > 0.0f &&
+            ctx->used > ctx->soft_start && ctx->last_utf8_complete &&
+            !ctx->soft_end_tokens.empty()) {
+            const float boost = std::min(30.0f, ctx->soft_slope * (float) (ctx->used - ctx->soft_start));
+            bool modified = false;
+            for (const llama_token tok : ctx->soft_end_tokens) {
+                if (tok >= 0 && (size_t) tok < cur_p->size && cur_p->data[tok].id == tok) {
+                    cur_p->data[tok].logit += boost;
+                    modified = true;
+                } else {
+                    for (size_t i = 0; i < cur_p->size; i++) {
+                        if (cur_p->data[i].id == tok) {
+                            cur_p->data[i].logit += boost;
+                            modified = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (modified) {
+                cur_p->sorted = false;
+            }
+        }
+        return;
+    }
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
@@ -194,6 +236,8 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
     ctx->state = REASONING_BUDGET_IDLE;
     ctx->remaining = ctx->budget;
+    ctx->used = 0;
+    ctx->last_utf8_complete = true;
     ctx->start_matcher.reset();
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
@@ -203,7 +247,8 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
-        int32_t budget, common_reasoning_budget_state initial_state);
+        int32_t budget, common_reasoning_budget_state initial_state,
+        int32_t soft_start, float soft_slope);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
 
@@ -241,24 +286,39 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
+        common_reasoning_budget_state     initial_state,
+        int32_t                           soft_start,
+        float                             soft_slope) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
     }
 
+    token_matcher end_matcher(end_seqs);
+    llama_tokens soft_end_tokens;
+    for (const auto & seq : end_matcher.seqs) {
+        if (!seq.empty() && std::find(soft_end_tokens.begin(), soft_end_tokens.end(), seq.front()) == soft_end_tokens.end()) {
+            soft_end_tokens.push_back(seq.front());
+        }
+    }
+
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
         /* .ctx   = */ new common_reasoning_budget_ctx {
-            /* .vocab         = */ vocab,
-            /* .start_matcher = */ token_matcher(start_seqs),
-            /* .end_matcher   = */ token_matcher(end_seqs),
-            /* .forced_tokens = */ forced_tokens,
-            /* .budget        = */ budget,
-            /* .remaining     = */ budget,
-            /* .state         = */ initial_state,
-            /* .force_pos     = */ 0,
-            /* .end_match     = */ -1,
+            /* .vocab              = */ vocab,
+            /* .start_matcher      = */ token_matcher(start_seqs),
+            /* .end_matcher        = */ std::move(end_matcher),
+            /* .forced_tokens      = */ forced_tokens,
+            /* .soft_end_tokens    = */ std::move(soft_end_tokens),
+            /* .budget             = */ budget,
+            /* .remaining          = */ budget,
+            /* .used               = */ 0,
+            /* .soft_start         = */ soft_start,
+            /* .soft_slope         = */ soft_slope,
+            /* .last_utf8_complete = */ true,
+            /* .state              = */ initial_state,
+            /* .force_pos          = */ 0,
+            /* .end_match          = */ -1,
         }
     );
 }
@@ -269,8 +329,10 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
-    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
+        common_reasoning_budget_state     initial_state,
+        int32_t                           soft_start,
+        float                             soft_slope) {
+    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state, soft_start, soft_slope);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {

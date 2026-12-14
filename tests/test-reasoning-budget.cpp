@@ -8,6 +8,7 @@
 #undef NDEBUG
 #endif
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -375,6 +376,72 @@ static void test_utf8_boundary_detection() {
     GGML_ASSERT(common_utf8_is_complete(std::string("hello\xC3\xA9", 7)));    // ASCII + complete 2-byte
 }
 
+static void test_reasoning_budget_soft_ramp() {
+    const std::vector<llama_token> start  = {100};
+    const std::vector<llama_token> end    = {101};
+    const std::vector<llama_token> forced = {101};
+
+    // Unlimited hard cap (INT_MAX), soft ramp starts after 2 reasoning tokens, slope = 0.5f
+    auto * smpl = common_reasoning_budget_init(
+        nullptr, {start}, {end}, forced, INT_MAX, REASONING_BUDGET_IDLE, 2, 0.5f);
+
+    auto apply_and_check = [&](float expected_boost) {
+        std::vector<llama_token_data> cur(200);
+        for (int i = 0; i < 200; ++i) {
+            cur[i] = { i, 1.0f, 0.0f };
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, true };
+        llama_sampler_apply(smpl, &cur_p);
+
+        for (int i = 0; i < 200; ++i) {
+            const float want = (i == 101) ? (1.0f + expected_boost) : 1.0f;
+            GGML_ASSERT(std::fabs(cur[i].logit - want) < 1e-5f);
+        }
+        if (expected_boost > 0.0f) {
+            GGML_ASSERT(!cur_p.sorted);
+        }
+    };
+
+    // IDLE: no boost
+    apply_and_check(0.0f);
+
+    // Enter <think> -> COUNTING, used=0
+    llama_sampler_accept(smpl, 100);
+    apply_and_check(0.0f);
+
+    // used=1, 2 (<= soft_start=2): still no boost
+    llama_sampler_accept(smpl, 50);
+    apply_and_check(0.0f);
+    llama_sampler_accept(smpl, 51);
+    apply_and_check(0.0f);
+
+    // used=3 -> boost = 0.5 * (3 - 2) = 0.5
+    llama_sampler_accept(smpl, 52);
+    apply_and_check(0.5f);
+
+    // used=4 -> boost = 0.5 * (4 - 2) = 1.0
+    llama_sampler_accept(smpl, 53);
+    apply_and_check(1.0f);
+
+    // Natural end </think> -> DONE, boost returns to 0
+    llama_sampler_accept(smpl, 101);
+    GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_DONE);
+    apply_and_check(0.0f);
+
+    // Re-arm on second <think> -> used resets to 0
+    llama_sampler_accept(smpl, 100);
+    GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
+    apply_and_check(0.0f);
+
+    // Verify boost cap at +30.0f
+    for (int i = 0; i < 100; ++i) {
+        llama_sampler_accept(smpl, 50);
+    }
+    apply_and_check(30.0f);
+
+    llama_sampler_free(smpl);
+}
+
 int main(void) {
     // Reasoning budget sampler tests
     printf("Testing reasoning budget sampler... ");
@@ -511,8 +578,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_soft_ramp();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();
