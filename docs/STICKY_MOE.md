@@ -30,7 +30,11 @@ Given `--moe-cache-mib <M>` and `-cmoe`:
 
 1. Host-resident MoE layers on each GPU device are grouped by identical expert tensor layout (shape, quantization type, scale layout). Budget is split across groups proportionally to each group's total host expert bytes, so every group caches the same fraction of its experts.
 2. Unlike standard ClassLRU (which pools slots across all layers in a group and exposes all `g.n_slots` to `MUL_MAT_ID`), Sticky MoE partitions each group's bank into **equal, contiguous per-layer slices**:
-   $$\text{cap} = \min\!\left(E,\; \left\lfloor \frac{g.\text{n\_slots}}{|g.\text{layers}|} \right\rfloor\right)$$
+
+   ```math
+   \text{cap} = \min\!\left(E,\; \left\lfloor \frac{g.\text{n\_slots}}{|g.\text{layers}|} \right\rfloor\right)
+   ```
+
    Layer $l$ at index $i$ in group $g$ owns physical slots $[\,i \cdot \text{cap},\; (i+1) \cdot \text{cap}\,)$, exposed via a compact `ggml_view_3d` with `ne[2] = cap`.
    - Eliminates cross-layer slot starvation.
    - Keeps `MUL_MAT_ID` `ne[2]` small ($\le E$), allowing sticky caching to run cleanly during large-batch prefill as well as decode.
@@ -39,9 +43,15 @@ Given `--moe-cache-mib <M>` and `-cmoe`:
    - `sticky_mask_dev`: `F32 [E, 1]` additive router mask (`0.0f` for cached experts, `-1e30f` for uncached experts).
    - `sticky_slot_map_dev`: `I32 [1, E]` mapping expert ID $e \in [0, E)$ to its local slot $s \in [0, \text{cap})$ (or `cap` if uncached).
 4. **Startup pre-fill**: Experts $e \in [0, \text{cap})$ are loaded sequentially in 16 MiB chunks via `pread()` (`F_NOCACHE` on macOS / `POSIX_FADV_DONTNEED` on Linux) into each layer's bank slice (`~1.2 s` for `6.5 GiB` on NVMe). Initial state:
-   $$\text{slot\_map}[e] = \begin{cases} e & e < \text{cap} \\ \text{cap} & e \ge \text{cap} \end{cases}, \quad
-     \text{mask}[e] = \begin{cases} 0.0 & e < \text{cap} \\ -10^{30} & e \ge \text{cap} \end{cases}$$
-   $$\text{vote\_ema}[e] = 0.0, \quad \text{use\_ema}[e] = \begin{cases} 1/E & e < \text{cap} \\ 0.0 & e \ge \text{cap} \end{cases}$$
+
+   ```math
+   \begin{aligned}
+   \text{slot\_map}[e] &= \begin{cases} e & e < \text{cap} \\ \text{cap} & e \ge \text{cap} \end{cases}, &
+   \text{mask}[e] &= \begin{cases} 0.0 & e < \text{cap} \\ -10^{30} & e \ge \text{cap} \end{cases} \\
+   \text{vote\_ema}[e] &= 0.0, &
+   \text{use\_ema}[e] &= \begin{cases} 1/E & e < \text{cap} \\ 0.0 & e \ge \text{cap} \end{cases}
+   \end{aligned}
+   ```
 5. **Host pinning & direct-IO reader disabled**: In sticky mode, `moe_cache_pins::pin()` and `moe_cache_reader` are skipped so host mmap'd experts are never page-locked into RAM and no 64 MiB direct-IO staging ring is allocated.
 6. **GPU-mirrored Hadamard transforms**: For Hadamard-folded weights (`prism.hadamard`, e.g. `D4_INT8` / `E8_INT8`), any host-resident rotation matrix and sign vectors used by cached experts are deduplicated and mirrored once onto the cache GPU (`~266 KiB` total for Qwen4). This prevents `-cmoe` from bouncing every layer's Hadamard input transform GPU → CPU → GPU.
 
@@ -54,10 +64,18 @@ For each cached MoE layer $l$ (when `cap < E` and either $n_{\text{tokens}} \le 
 1. **Capture unmasked logits**: Immediately after computing router logits $z \in \mathbb{R}^{E \times T}$ (including `gate_inp_b` if present), `raw_logits = z` is saved and marked `ggml_set_output(raw_logits)` inside `llama_moe_cache::build_lookup()` so `ggml_gallocr` keeps it alive on device until `post_compute()`.
 2. **Apply additive device mask**:
    - **Pure Softmax gating** (`SOFTMAX`, no `exp_probs_b`, no expert groups, non-Llama4/GroveMoE — e.g. Qwen3/Qwen4/Mixtral):
-     $$z_{\text{masked}} = z + \text{sticky\_mask\_dev}$$
+
+     ```math
+     z_{\text{masked}} = z + \text{sticky\_mask\_dev}
+     ```
+
      added **before** `ggml_soft_max`. Because `exp(-1e30) == 0`, uncached experts receive exact probability `0`, and cached experts' probabilities are automatically renormalized over the cached subset. Furthermore, `SOFT_MAX -> ARGSORT_TOP_K -> GET_ROWS` remains intact so backend `TOPK_MOE` kernel fusion still triggers.
    - **Biased / Sigmoid / Softmax-Weight / Grouped gating** (e.g. DeepSeek-V3, Llama4, GroveMoE):
-     $$\text{selection\_probs}_{\text{masked}} = \text{selection\_probs} + \text{sticky\_mask\_dev}$$
+
+     ```math
+     \text{selection\_probs}_{\text{masked}} = \text{selection\_probs} + \text{sticky\_mask\_dev}
+     ```
+
      added immediately **before** `ggml_argsort_top_k`. Uncached experts are excluded from top-$k$ selection while the selected cached experts keep their exact unbiased `probs` (followed by `norm_w` renormalization if enabled).
 3. **Zero-split slot lookup**: `build_lookup()` emits `slots = ggml_get_rows(sticky_slot_map_dev, selected_experts)`. Because `sticky_slot_map_dev` resides in GPU weight memory (not host memory), `ggml_backend_sched` creates **zero graph splits** and **zero per-layer CPU synchronization points**.
 
@@ -70,23 +88,46 @@ After `ggml_backend_sched_graph_compute_async(sched, gf)` completes a ubatch (in
 1. **Batched readback & single sync**: Identifies all active sticky layers whose `raw_logits` tensor appears as an output node of `gf`, queues `ggml_backend_tensor_get_async()` for each layer's `raw_logits` (total $40 \times 256 \times 4\text{ B} = 40\text{ KiB}$ during decode), and calls `ggml_backend_synchronize(backend)` **once per GPU device**. At this point the GPU is completely idle between ubatches.
 2. **Commit ready promotions (async mode)**: Drains any completed prefetches for layer $l$ from the background worker's `ready_by_layer[l]` queue. Because the GPU is idle between steps, **no slot is actively executing** — there is zero active-slot eviction conflict and zero deferred commits even after large prefill batches.
    - Victim slot selection:
-     $$s_{\text{out}} = \arg\min_{0 \le s < \text{cap}} \text{use\_ema}\!\left[\text{key\_of}[s]\right], \quad e_{\text{out}} = \text{key\_of}[s_{\text{out}}]$$
+
+     ```math
+     s_{\text{out}} = \arg\min_{0 \le s < \text{cap}} \text{use\_ema}\!\left[\text{key\_of}[s]\right], \quad e_{\text{out}} = \text{key\_of}[s_{\text{out}}]
+     ```
+
    - Asynchronous upload of the staged expert's weight projections (`gate`, `up`, `down` or `gate_up`) and per-expert scales into physical slot `sticky_slot_base + s_out`.
    - Atomic metadata swap:
-     $$\text{slot\_map}[e_{\text{out}}] \leftarrow \text{cap}, \quad \text{slot\_map}[e_{\text{in}}] \leftarrow s_{\text{out}}, \quad \text{key\_of}[s_{\text{out}}] \leftarrow e_{\text{in}}$$
-     $$\text{mask}[e_{\text{out}}] \leftarrow -10^{30}, \quad \text{mask}[e_{\text{in}}] \leftarrow 0.0$$
-     $$\text{use\_ema}[e_{\text{in}}] \leftarrow \max\!\left(\text{use\_ema}[e_{\text{in}}],\; \text{vote\_ema}[e_{\text{in}}]\right)$$
+
+     ```math
+     \begin{aligned}
+     \text{slot\_map}[e_{\text{out}}] &\leftarrow \text{cap}, \quad \text{slot\_map}[e_{\text{in}}] \leftarrow s_{\text{out}}, \quad \text{key\_of}[s_{\text{out}}] \leftarrow e_{\text{in}} \\
+     \text{mask}[e_{\text{out}}] &\leftarrow -10^{30}, \quad \text{mask}[e_{\text{in}}] \leftarrow 0.0 \\
+     \text{use\_ema}[e_{\text{in}}] &\leftarrow \max\!\left(\text{use\_ema}[e_{\text{in}}],\; \text{vote\_ema}[e_{\text{in}}]\right)
+     \end{aligned}
+     ```
+
      *(Seeding `use_ema[e_in]` with at least `vote_ema[e_in]` gives a newly promoted expert immediate protection against thrashing/ping-pong eviction.)*
-3. **Vote-EMA & Usage-EMA update**: For each token $t \in [0, T)$ in the ubatch, compute the unmasked softmax distribution $p_t = \text{softmax}(\text{raw\_logits}[:, t])$ and update:
-   $$\text{vote\_ema}[e] \leftarrow \beta_v \cdot \text{vote\_ema}[e] + (1 - \beta_v) \cdot p_t[e] \quad \forall e \in [0, E)$$
-   $$\text{use\_ema}[e]  \leftarrow \beta_u \cdot \text{use\_ema}[e]  + (1 - \beta_u) \cdot p_t[e] \quad \forall e \text{ currently cached}$$
+3. **Vote-EMA & Usage-EMA update**: For each token $t \in [0, T)$ in the ubatch, compute the unmasked softmax distribution $p_t = \operatorname{softmax}(z[:, t])$ from `raw_logits` and update:
+
+   ```math
+   \begin{aligned}
+   \text{vote\_ema}[e] &\leftarrow \beta_v \cdot \text{vote\_ema}[e] + (1 - \beta_v) \cdot p_t[e] && \forall e \in [0, E) \\
+   \text{use\_ema}[e]  &\leftarrow \beta_u \cdot \text{use\_ema}[e]  + (1 - \beta_u) \cdot p_t[e] && \forall e \text{ currently cached}
+   \end{aligned}
+   ```
+
    Default decays:
    - $\beta_v = 0.95$ (half-life $\approx 13.5$ tokens): responsive to domain/topic shifts.
    - $\beta_u = 0.98$ (half-life $\approx 34.3$ tokens): slower decay for incumbents so useful cached experts are not evicted by brief noise.
 4. **Hysteresis promotion rule**: Find the highest-voted uncached expert not already in flight, and the coldest currently cached expert:
-   $$e_{\text{in}} = \arg\max_{\substack{e \notin \mathcal{C} \\ e \notin \text{in\_flight}}} \text{vote\_ema}[e], \qquad u_{\min} = \min_{e \in \mathcal{C}} \text{use\_ema}[e]$$
+
+   ```math
+   e_{\text{in}} = \arg\max_{\substack{e \notin \mathcal{C} \\ e \notin \text{in\_flight}}} \text{vote\_ema}[e], \qquad u_{\min} = \min_{e \in \mathcal{C}} \text{use\_ema}[e]
+   ```
+
    Enqueue $e_{\text{in}}$ to the background prefetcher **if and only if**:
-   $$\text{vote\_ema}[e_{\text{in}}] \ge \theta_{\min} \quad \text{AND} \quad \text{vote\_ema}[e_{\text{in}}] > r \cdot u_{\min}$$
+
+   ```math
+   \text{vote\_ema}[e_{\text{in}}] \ge \theta_{\min} \quad \text{AND} \quad \text{vote\_ema}[e_{\text{in}}] > r \cdot u_{\min}
+   ```
    Defaults: $\theta_{\min} = 0.004$ (`LLAMA_MOE_CACHE_STICKY_MIN_VOTE`), hysteresis ratio $r = 1.50$ (`LLAMA_MOE_CACHE_STICKY_HYST`), rate-limited to `max_swaps = 1` per layer per decode step (up to `min(4, 2 * max_swaps)` at the end of a prefill ubatch with $T \ge 16$).
    - Layers are iterated in **round-robin order** (`(rr_offset + i) % n_layers`) each step so deeper layers can never starve on staging-pool capacity during cold warmup.
    - In deterministic benchmark mode (`LLAMA_MOE_CACHE_STICKY_SYNC=1`), `enqueue()` reads synchronously and `commit_ready()` runs immediately after the enqueue loop so token $t$'s promotions take effect deterministically on token $t + 1$.
