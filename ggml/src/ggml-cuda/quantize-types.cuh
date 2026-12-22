@@ -196,6 +196,22 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
     static constexpr int bs = sizeof(block_iq3_s);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_D4_INT8> {
+    static constexpr int qk = QK_D4_INT8;
+    static constexpr int qr = 1;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_d4_int8);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_E8_INT8> {
+    static constexpr int qk = QK_E8_INT8;
+    static constexpr int qr = 1;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_e8_int8);
+};
+
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,

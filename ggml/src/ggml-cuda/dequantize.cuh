@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "d4e8-tables.cuh"
 #include "common-float.cuh"
 #include "convert.cuh"
 
@@ -457,4 +458,41 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] & 0xf]*0.5f);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
     }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_d4_int8(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_d4_int8 * x = (const block_d4_int8 *) vx + ibs;
+    const float   d  = x->d;
+    const uint8_t sb = x->signs[tid];
+    const int     v0 = d4e8_apply_signs_i8x4(d4_int8_grid_u32_gpu[x->shapes[tid * 2 + 0]], sb & 0xFu);
+    const int     v1 = d4e8_apply_signs_i8x4(d4_int8_grid_u32_gpu[x->shapes[tid * 2 + 1]], (sb >> 4) & 0xFu);
+    dst_t * y = yy + tid * 8;
+    y[0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >>  0));
+    y[1] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >>  8));
+    y[2] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >> 16));
+    y[3] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >> 24));
+    y[4] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >>  0));
+    y[5] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >>  8));
+    y[6] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >> 16));
+    y[7] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >> 24));
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_e8_int8(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_e8_int8 * x = (const block_e8_int8 *) vx + ibs;
+    const float   d  = x->d;
+    const int     sh = x->shapes[tid];
+    const uint8_t sb = x->signs[tid];
+    const int     v0 = d4e8_apply_signs_i8x4(e8_int8_grid_u32_gpu[sh][0], sb & 0xFu);
+    const int     v1 = d4e8_apply_signs_i8x4(e8_int8_grid_u32_gpu[sh][1], (sb >> 4) & 0xFu);
+    dst_t * y = yy + tid * 8;
+    y[0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >>  0));
+    y[1] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >>  8));
+    y[2] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >> 16));
+    y[3] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v0 >> 24));
+    y[4] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >>  0));
+    y[5] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >>  8));
+    y[6] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >> 16));
+    y[7] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(v1 >> 24));
 }

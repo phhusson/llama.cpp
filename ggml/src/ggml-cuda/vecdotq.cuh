@@ -2,6 +2,7 @@
 
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "d4e8-tables.cuh"
 
 #include <cstdint>
 
@@ -1441,6 +1442,53 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
+}
+
+#define VDR_D4_INT8_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_d4_int8_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_d4_int8 * bx = (const block_d4_int8 *) vbq + kbx;
+    const block_q8_1    * by = bq8_1 + iqs; // iqs = b32 in 0..7
+
+    int sumi = 0;
+#pragma unroll
+    for (int g0 = 0; g0 < 8; ++g0) {
+        const int      g    = iqs * 8 + g0;
+        const uint32_t mag4 = d4_int8_grid_u32_gpu[bx->shapes[g]];
+        const uint32_t s4   = (bx->signs[g >> 1] >> ((g & 1) * 4)) & 0xFu;
+        const int      v    = d4e8_apply_signs_i8x4(mag4, s4);
+        const int      u    = get_int_b4(by->qs, g0);
+        sumi = ggml_cuda_dp4a(v, u, sumi);
+    }
+
+    return bx->d * __low2float(by->ds) * (float) sumi;
+}
+
+#define VDR_E8_INT8_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_e8_int8_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_e8_int8 * bx = (const block_e8_int8 *) vbq + kbx;
+    const block_q8_1    * by = bq8_1 + iqs; // iqs = b32 in 0..7
+
+    int sumi = 0;
+#pragma unroll
+    for (int g0 = 0; g0 < 4; ++g0) {
+        const int      g  = iqs * 4 + g0;
+        const int      sh = bx->shapes[g];
+        const uint32_t sb = bx->signs[g];
+        const int      v0 = d4e8_apply_signs_i8x4(e8_int8_grid_u32_gpu[sh][0], sb & 0xFu);
+        const int      v1 = d4e8_apply_signs_i8x4(e8_int8_grid_u32_gpu[sh][1], (sb >> 4) & 0xFu);
+        const int      u0 = get_int_b4(by->qs, g0 * 2 + 0);
+        const int      u1 = get_int_b4(by->qs, g0 * 2 + 1);
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+    }
+
+    return bx->d * __low2float(by->ds) * (float) sumi;
 }
 
 // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
