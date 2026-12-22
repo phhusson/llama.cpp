@@ -1619,7 +1619,9 @@ struct ggml_backend_vk_context {
 
     struct vk_npu_pending_job {
         uint64_t job_id = 0;
+        uint64_t prep_id = 0;
         int      slot = 0;
+        int      b_slot = 0;
         uint32_t M_npu = 0;
         uint32_t N_npu = 0;
         uint32_t K = 0;
@@ -1627,6 +1629,7 @@ struct ggml_backend_vk_context {
         bool     cpu_unpack = false;
         vk_buffer scale_a_buf = nullptr;
         ggml_tensor * dst = nullptr;
+        const ggml_tensor * src1 = nullptr;
     };
     std::vector<vk_npu_pending_job> pending_npu_jobs;
     bool fused_gdn_state_cpy {};

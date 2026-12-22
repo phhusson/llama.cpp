@@ -321,7 +321,8 @@ void main() {
         const uint my_e0 = gl_WorkGroupID.y;
         const uint my_e1 = gl_WorkGroupID.z;
         const uint nei1  = p.expert_i1;
-        const int my_expert = data_ids[my_e0 + my_e1 * p.nbi1];
+        const uint nbi1  = p.ids_row_offset;
+        const int my_expert = data_ids[my_e0 + my_e1 * nbi1];
 
         if (my_expert == -1) {
             if (gl_LocalInvocationID.x == 0u) {
@@ -345,7 +346,7 @@ void main() {
                 if (lane < total_slots) {
                     const uint le1 = lane / p.nei0;
                     const uint le0 = lane - le1 * p.nei0;
-                    lane_match = (data_ids[le0 + le1 * p.nbi1] == my_expert);
+                    lane_match = (data_ids[le0 + le1 * nbi1] == my_expert);
                 }
                 const uvec4 ballot = subgroupBallot(lane_match);
                 const uint lo = ballot.x;
@@ -385,7 +386,7 @@ void main() {
                 for (uint e1 = 0u; e1 <= my_e1; ++e1) {
                     const uint e0_end = (e1 == my_e1) ? my_e0 : p.nei0;
                     for (uint e0 = 0u; e0 < e0_end; ++e0) {
-                        if (data_ids[e0 + e1 * p.nbi1] == my_expert) {
+                        if (data_ids[e0 + e1 * nbi1] == my_expert) {
                             prior_matches++;
                         }
                     }
@@ -395,7 +396,7 @@ void main() {
                     for (uint e1 = my_e1; e1 < nei1 && match_count < MAX_COALESCE; ++e1) {
                         const uint e0_start = (e1 == my_e1) ? (my_e0 + 1u) : 0u;
                         for (uint e0 = e0_start; e0 < p.nei0 && match_count < MAX_COALESCE; ++e0) {
-                            if (data_ids[e0 + e1 * p.nbi1] == my_expert) {
+                            if (data_ids[e0 + e1 * nbi1] == my_expert) {
                                 const uint sl = e1 * p.nei0 + e0;
                                 if (match_count == 1u) { s1 = sl; }
                                 else if (match_count == 2u) { s2 = sl; }

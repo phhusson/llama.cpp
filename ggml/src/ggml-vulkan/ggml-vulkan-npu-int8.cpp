@@ -53,7 +53,7 @@ constexpr size_t kSizeA = 32ull * 1024 * 1024;
 constexpr size_t kSizeB = 32ull * 1024 * 1024;
 constexpr size_t kSizeC = 96ull * 1024 * 1024;
 constexpr size_t kSizeP = 4096;
-constexpr size_t kPoolABytes = 1536ull * 1024 * 1024; // 1.5 GiB pre-allocated XRT A_i8 weight cache pool
+constexpr size_t kPoolABytes = 1536ull * 1024 * 1024; // 1.5 GiB pre-allocated XRT A_i8 weight cache pool (fits all 40L big dense + K/V + shexp!)
 
 static void parallel_memcpy(void * dst, const void * src, size_t nbytes) {
 #ifdef _OPENMP
@@ -181,7 +181,9 @@ static void parallel_unpack_c_f32(
 
 struct npu_job {
     uint64_t job_id  = 0;
+    uint64_t prep_wait_id = 0;
     int      slot    = 0;
+    int      b_slot  = 0;
     uint32_t M_npu   = 0;
     uint32_t N_npu   = 0;
     uint32_t K       = 0;
@@ -282,10 +284,14 @@ struct npu_int8_engine {
     bool ok = false;
     bool debug = false;
     bool profile = false;
-    bool enable_q8 = false;
+    bool enable_q8 = true;
     bool zerocopy = false;
     bool a_pool_subbo_ok = true;
     uint32_t min_n = 1024;
+    uint32_t min_m = 1024;
+    uint32_t min_k = 1024;
+    uint64_t min_flops = 24'000'000'000ULL;
+    bool enable_m_tail = false;
     int override_ratio = 0;
 
     std::mutex init_mutex;
@@ -363,17 +369,19 @@ struct npu_int8_engine {
             const int idx_now = prof_count++;
             const bool do_prof = profile && (idx_now < 8 || (idx_now >= 80 && idx_now < 86));
             // 1. Wait for GPU Cmdbuf 1 (pack_a + pack_b) to finish writing vk_a & vk_b
+            const uint64_t wait_val = job.prep_wait_id ? job.prep_wait_id : job.job_id;
             VkSemaphoreWaitInfo wi{};
             wi.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
             wi.semaphoreCount = 1;
             wi.pSemaphores    = &prep_sem;
-            wi.pValues        = &job.job_id;
+            wi.pValues        = &wait_val;
             const VkResult wr = pfn_wait_sem(vk_dev, &wi, 10'000'000'000ULL);
             const int64_t t_woke = do_prof ? ggml_time_us() : 0;
 
             if (wr == VK_SUCCESS) {
                 if (zerocopy) {
                     const int s = job.slot;
+                    const int bs = job.b_slot;
                     xrt::bo * run_bo_a = &bo_a_slot[s];
                     if (job.weight_key != 0) {
                         std::lock_guard<std::mutex> alock(a_cache_mutex);
@@ -394,7 +402,7 @@ struct npu_int8_engine {
                     const int64_t t_cpin = do_prof ? ggml_time_us() : 0;
 
                     try {
-                        auto run = kernel(3u, bo_inst, inst_bytes, *run_bo_a, bo_b_slot[s], bo_c_slot[s], bo_p_slot[s]);
+                        auto run = kernel(3u, bo_inst, inst_bytes, *run_bo_a, bo_b_slot[bs], bo_c_slot[s], bo_p_slot[s]);
                         auto st = run.wait(std::chrono::seconds(10));
                         if (st != ERT_CMD_STATE_COMPLETED) {
                             GGML_LOG_ERROR("VK_NPU_INT8(ZC): job %llu NPU state=%d\n",
@@ -550,6 +558,21 @@ struct npu_int8_engine {
         if (const char * mn = std::getenv("GGML_VK_NPU_INT8_MIN_N")) {
             const int v = std::atoi(mn);
             if (v >= 256) min_n = (uint32_t) v;
+        }
+        if (const char * mm = std::getenv("GGML_VK_NPU_INT8_MIN_M")) {
+            const int v = std::atoi(mm);
+            if (v >= 256) min_m = (uint32_t) v;
+        }
+        if (const char * mk = std::getenv("GGML_VK_NPU_INT8_MIN_K")) {
+            const int v = std::atoi(mk);
+            if (v >= 256) min_k = (uint32_t) v;
+        }
+        if (const char * mf = std::getenv("GGML_VK_NPU_INT8_MIN_GFLOP")) {
+            const int v = std::atoi(mf);
+            if (v >= 1) min_flops = (uint64_t) v * 1'000'000'000ULL;
+        }
+        if (const char * mt = std::getenv("GGML_VK_NPU_INT8_M_TAIL")) {
+            enable_m_tail = (*mt && std::strcmp(mt, "0") != 0);
         }
         if (const char * r = std::getenv("GGML_VK_NPU_INT8_RATIO")) {
             const int v = std::atoi(r);
@@ -825,41 +848,39 @@ bool ggml_vk_npu_int8_plan(
     const uint64_t M = (uint64_t) src0->ne[1];
     const uint64_t N = (uint64_t) src1->ne[1];
 
-    if (N < eng.min_n || K < 1024 || K > 8192 || M < 1024) return false;
+    if (N < eng.min_n || K < eng.min_k || K > 8192 || M < eng.min_m) return false;
     if (src0->type == GGML_TYPE_D4_INT8 && (K % 256) != 0) return false;
     if (src0->type == GGML_TYPE_Q8_0 && (K % 128) != 0) return false;
 
     const uint32_t tm_core = choose_tm_core((uint32_t) K);
     const uint32_t m_strip = 4u * tm_core;
     const uint32_t M_npu   = (uint32_t) ((M / m_strip) * m_strip);
-    if (M_npu < m_strip || M_npu != M || M_npu > 16384) return false;
+    if (M_npu < m_strip || M_npu > 16384) return false;
+    if (M_npu != M && (!eng.enable_m_tail || (M - M_npu) > 16u)) return false;
 
     const uint64_t flops = 2ull * M_npu * N * K;
-    if (flops < 24'000'000'000ULL) return false; // only offload compute-bound dense ops (>= 24 GFLOP; keeps a_pool_bo hit rate 100% & preserves RMS_NORM_Q8_1 fusion on HC)
+    if (flops < eng.min_flops) return false;
 
     int ratio_pct = eng.override_ratio;
     if (ratio_pct <= 0) {
         if (eng.zerocopy) {
             if (src0->type == GGML_TYPE_D4_INT8) {
-                // Q8_128 boosts GPU D4_INT8 from ~6.4 to ~9.15 TFLOPS, so rebalance NPU share to ~28-30%.
                 if (K == 2048) {
-                    ratio_pct = 28;
+                    ratio_pct = 30; // linear_attn_qkvz & Qcur_full (warm D4 GPU ~6.5-7 TFLOPS vs NPU 5 TOPS)
                 } else if (K == 4096) {
-                    ratio_pct = 30;
-                } else if (K == 8192) {
-                    ratio_pct = 28;
+                    ratio_pct = 28; // attn_out / ssm_out
                 } else {
                     ratio_pct = 28;
                 }
             } else {
-                if (K == 2048) {
-                    ratio_pct = 44;
+                if (K == 2048 && M == 8192) {
+                    ratio_pct = 58; // Qcur_full Q8_0: GPU 2.76 TFLOPS vs NPU 5.1 TOPS!
+                } else if (K == 2048) {
+                    ratio_pct = 46; // linear_attn_qkvz Q8_0: GPU 5.04 TFLOPS vs NPU 5.1 TOPS
                 } else if (K == 4096) {
-                    ratio_pct = 46;
-                } else if (K == 8192) {
-                    ratio_pct = 44;
+                    ratio_pct = 34; // attn_out / ssm_out Q8_0: GPU 5.82 TFLOPS vs NPU 3.5 TOPS
                 } else {
-                    ratio_pct = 42;
+                    ratio_pct = 40;
                 }
             }
         } else {
@@ -907,12 +928,16 @@ bool ggml_vk_npu_int8_enqueue(
     void *   vk_c_ptr,
     const float * scale_a_ptr,
     const float * scale_b_ptr,
-    const char * debug_name) {
+    const char * debug_name,
+    int      b_slot,
+    uint64_t prep_wait_id) {
     auto & eng = get_engine();
     if (!eng.ok || !eng.worker.joinable()) return false;
     npu_job j;
     j.job_id     = job_id;
+    j.prep_wait_id = prep_wait_id ? prep_wait_id : job_id;
     j.slot       = slot;
+    j.b_slot     = (b_slot >= 0) ? b_slot : slot;
     j.M_npu      = M_npu;
     j.N_npu      = N_npu;
     j.K          = K;
@@ -958,7 +983,7 @@ void ggml_vk_npu_int8_get_caps(ggml_vk_npu_int8_caps *) {}
 bool ggml_vk_npu_int8_alloc_a_slot(uint64_t, uint32_t, uint32_t, size_t *, bool *) { return false; }
 bool ggml_vk_npu_int8_attach_vulkan(VkDevice, VkSemaphore, VkSemaphore) { return false; }
 bool ggml_vk_npu_int8_plan(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint32_t *, uint32_t *, uint32_t *) { return false; }
-bool ggml_vk_npu_int8_enqueue(uint64_t, int, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, bool, bool, void *, void *, void *, const float *, const float *, const char *) { return false; }
+bool ggml_vk_npu_int8_enqueue(uint64_t, int, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, bool, bool, void *, void *, void *, const float *, const float *, const char *, int, uint64_t) { return false; }
 void ggml_vk_npu_int8_synchronize() {}
 void ggml_vk_npu_int8_detach_vulkan() {}
 bool ggml_vk_npu_int8_debug() { return false; }

@@ -258,6 +258,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
         }                                                                            \
     }
 
+#if !defined(MUL_MAT_ID_COALESCED)
 void reduce_result_row_groups(const in FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint row_groups, const in uint rs, const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t tid) {
     FLOAT_TYPE rows[NUM_COLS][NUM_ROWS];
     if (row_groups == 2) {
@@ -269,6 +270,7 @@ void reduce_result_row_groups(const in FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], cons
     }
     reduce_result(rows, d_offset, first_row, NUM_ROWS, tid);
 }
+#endif // !defined(MUL_MAT_ID_COALESCED)
 
 // Compare against specialization constants to avoid runtime division in the common path.
 uint mmv_row_groups(const uint num_blocks_per_row, const uint it_size, const uint num_rows) {

@@ -9493,11 +9493,15 @@ static vk_fwht_q8_plan ggml_vk_fwht_plan_q8(const ggml_backend_vk_context * ctx,
                             npu_full_takes = true;
                         }
                     } else {
-                        static const bool disable_npu_async_fwht = std::getenv("GGML_VK_DISABLE_NPU_ASYNC") != nullptr;
-                        if (!disable_npu_async_fwht && ggml_vk_npu_int8_enabled() &&
+                        static const int npu_async_mode_fwht = [] {
+                            if (std::getenv("GGML_VK_DISABLE_NPU_ASYNC") != nullptr) return 0;
+                            if (const char * v = std::getenv("GGML_VK_NPU_ASYNC_MODE")) return std::atoi(v);
+                            return 1;
+                        }();
+                        if (npu_async_mode_fwht >= 2 && ggml_vk_npu_int8_enabled() &&
                             mm_src0->type == GGML_TYPE_D4_INT8 &&
                             mm_src0->ne[0] == 2048 && mm_src0->ne[1] == 512 &&
-                            mm_src1->ne[1] >= 2048 && (mm_src1->ne[1] % 256) == 0) {
+                            mm_src1->ne[1] >= 512 && (mm_src1->ne[1] % 256) == 0) {
                             npu_full_takes = true;
                         }
                     }
@@ -10559,6 +10563,7 @@ static void ggml_vk_npu_int8_drain_pending(
 
     for (const auto & job : ctx->pending_npu_jobs) {
         auto & sl = ctx->device->npu_int8_slots[job.slot];
+        auto & bsl = ctx->device->npu_int8_slots[job.b_slot];
         const vk_subbuffer dst_sb = ggml_vk_tensor_subbuffer(ctx, job.dst, false);
         const uint32_t stride_d = (uint32_t)(job.dst->nb[1] / sizeof(float));
         if (job.cpu_unpack) {
@@ -10571,7 +10576,7 @@ static void ggml_vk_npu_int8_drain_pending(
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_npu_int8_unpack_c_f32,
                 { vk_subbuffer{ sl.c, 0, (size_t)job.M_npu * job.N_npu * sizeof(int32_t) },
                   vk_subbuffer{ job.scale_a_buf, 0, (size_t)job.M_npu * sizeof(float) },
-                  vk_subbuffer{ sl.scale_b, 0, (size_t)job.N_npu * sizeof(float) },
+                  vk_subbuffer{ bsl.scale_b, 0, (size_t)job.N_npu * sizeof(float) },
                   dst_sb },
                 pc_c, { job.M_npu / 16u, job.N_npu / 64u, 1 });
         }
@@ -10602,8 +10607,12 @@ static bool ggml_vk_try_mul_mat_npu_int8_async(
     GGML_UNUSED(ctx); GGML_UNUSED(subctx); GGML_UNUSED(cgraph); GGML_UNUSED(node_idx); GGML_UNUSED(node_idx_begin);
     return false;
 #else
-    static const bool disable_npu_async = std::getenv("GGML_VK_DISABLE_NPU_ASYNC") != nullptr;
-    if (disable_npu_async || ctx->num_additional_fused_ops != 0 || vk_perf_logger_enabled || !ggml_vk_npu_int8_enabled()) {
+    static const int npu_async_mode = [] {
+        if (std::getenv("GGML_VK_DISABLE_NPU_ASYNC") != nullptr) return 0;
+        if (const char * v = std::getenv("GGML_VK_NPU_ASYNC_MODE")) return std::atoi(v);
+        return 1; // 0=off, 1=Q8_0 async (attn_k/v, Q8 shexp - zero FWHT conflict!), 2=D4+Q8 async
+    }();
+    if (npu_async_mode <= 0 || ctx->num_additional_fused_ops != 0 || vk_perf_logger_enabled || !ggml_vk_npu_int8_enabled()) {
         return false;
     }
     ggml_tensor * dst  = cgraph->nodes[node_idx];
@@ -10612,7 +10621,9 @@ static bool ggml_vk_try_mul_mat_npu_int8_async(
     if (!src0 || !src1 || dst->src[2] != nullptr) {
         return false;
     }
-    if (src0->type != GGML_TYPE_D4_INT8 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    const bool is_d4 = (src0->type == GGML_TYPE_D4_INT8);
+    const bool is_q8 = (src0->type == GGML_TYPE_Q8_0);
+    if ((!is_q8 && !(is_d4 && npu_async_mode >= 2)) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
@@ -10624,30 +10635,32 @@ static bool ggml_vk_try_mul_mat_npu_int8_async(
     const uint32_t K = (uint32_t)src0->ne[0];
     const uint32_t M = (uint32_t)src0->ne[1];
     const uint32_t N = (uint32_t)src1->ne[1];
-    if (K != 2048u || M != 512u || N < 2048u || (N % 256u) != 0u) {
+    if (K != 2048u || M != 512u || N < 1024u || (N % 256u) != 0u) {
         return false;
     }
     if (get_misalign_bytes(ctx, src0) != 0 || get_misalign_bytes(ctx, src1) != 0 || get_misalign_bytes(ctx, dst) != 0) {
         return false;
     }
-    // Only launch async full-NPU when a GPU MoE (MUL_MAT_ID) sits between this op and its first consumer!
-    bool saw_moe = false;
-    const int scan_end = std::min(cgraph->n_nodes, node_idx + 40);
+    // Launch async full-NPU when a heavy GPU op (MoE, large attn_q/qkv_gate, or FlashAttn) sits before the first consumer!
+    bool saw_heavy = false;
+    const int scan_end = std::min(cgraph->n_nodes, node_idx + 64);
     for (int k = node_idx + 1; k < scan_end; ++k) {
         const ggml_tensor * nd = cgraph->nodes[k];
         if (!nd) continue;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (nd->src[s] && ggml_vk_tensors_overlap(nd->src[s], dst, false)) {
-                if (!saw_moe) return false;
+                if (!saw_heavy) return false;
                 goto async_ok;
             }
         }
-        if (nd->op == GGML_OP_MUL_MAT_ID) {
-            saw_moe = true;
+        if (nd->op == GGML_OP_MUL_MAT_ID ||
+            nd->op == GGML_OP_FLASH_ATTN_EXT ||
+            (nd->op == GGML_OP_MUL_MAT && nd->src[0] && nd->src[0]->ne[1] >= 4096)) {
+            saw_heavy = true;
             break;
         }
     }
-    if (!saw_moe) {
+    if (!saw_heavy) {
         return false;
     }
 async_ok:
@@ -10730,11 +10743,31 @@ async_ok:
     }();
     const bool cpu_unpack_f32 = !zc && cpu_unpack_pref && (scale_a_buf->ptr != nullptr);
 
-    vk_pipeline pack_a_pl = ctx->device->pipeline_npu_int8_pack_a_d4;
+    // Reuse already-packed B_i8 + scale_b (and skip flush when A is cached!) for back-to-back paired ops
+    // sharing src1 (shexp_up + shexp_gate, Kcur + Vcur)!
+    int b_slot = slot;
+    uint64_t prep_wait_id = job_id;
+    bool b_reused = false;
+    if (zc && !ctx->pending_npu_jobs.empty()) {
+        const auto & prev = ctx->pending_npu_jobs.back();
+        if (prev.src1 == src1 && prev.N_npu == N && prev.K == K) {
+            b_slot = prev.b_slot;
+            b_reused = true;
+            if (a_is_cached) {
+                prep_wait_id = prev.prep_id;
+            }
+        }
+    }
+
+    vk_pipeline pack_a_pl = (src0->type == GGML_TYPE_D4_INT8)
+        ? ctx->device->pipeline_npu_int8_pack_a_d4
+        : ctx->device->pipeline_npu_int8_pack_a_q8;
     if (!a_is_cached) {
         ggml_pipeline_request_descriptor_sets(ctx, pack_a_pl, 1);
     }
-    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_npu_int8_pack_b_f32, 1);
+    if (!b_reused) {
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_npu_int8_pack_b_f32, 1);
+    }
 
     if (!a_is_cached) {
         vk_op_npu_int8_pack_a_push_constants pc_a { M, K, tm_core, n_tk };
@@ -10743,34 +10776,39 @@ async_ok:
             pc_a, { M, 1, 1 });
     }
 
-    vk_op_npu_int8_pack_b_push_constants pc_b { N, K, 0u, stride_b };
-    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_npu_int8_pack_b_f32,
-        { src1_sb, vk_subbuffer{ sl.b, 0, (size_t)N * K }, vk_subbuffer{ sl.scale_b, 0, (size_t)N * sizeof(float) } },
-        pc_b, { N / 8u, 1, 1 });
+    if (!b_reused) {
+        vk_op_npu_int8_pack_b_push_constants pc_b { N, K, 0u, stride_b };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_npu_int8_pack_b_f32,
+            { src1_sb, vk_subbuffer{ sl.b, 0, (size_t)N * K }, vk_subbuffer{ sl.scale_b, 0, (size_t)N * sizeof(float) } },
+            pc_b, { N / 8u, 1, 1 });
+    }
 
-    vk::MemoryBarrier host_vis_barrier(
-        vk::AccessFlagBits::eShaderWrite,
-        vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eMemoryRead);
-    subctx->s->buffer->buf.pipelineBarrier(
-        vk::PipelineStageFlagBits::eComputeShader,
-        vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
-        {}, { host_vis_barrier }, {}, {});
+    if (!a_is_cached || !b_reused) {
+        vk::MemoryBarrier host_vis_barrier(
+            vk::AccessFlagBits::eShaderWrite,
+            vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eMemoryRead);
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
+            {}, { host_vis_barrier }, {}, {});
 
-    subctx->s->signal_semaphores.push_back({ ctx->device->npu_int8_prep_sem, job_id });
-    ggml_vk_npu_int8_flush_and_reopen(ctx, subctx, node_idx_begin);
+        subctx->s->signal_semaphores.push_back({ ctx->device->npu_int8_prep_sem, job_id });
+        ggml_vk_npu_int8_flush_and_reopen(ctx, subctx, node_idx_begin);
+    }
 
+    auto & bsl = ctx->device->npu_int8_slots[b_slot];
     if (!ggml_vk_npu_int8_enqueue(
             job_id, slot, M, N, K, tm_core,
             weight_key, a_is_cached, cpu_unpack_f32,
-            sl.a->ptr, sl.b->ptr, sl.c->ptr,
+            sl.a->ptr, bsl.b->ptr, sl.c->ptr,
             static_cast<const float *>(scale_a_buf->ptr),
-            static_cast<const float *>(sl.scale_b->ptr),
-            dst->name)) {
+            static_cast<const float *>(bsl.scale_b->ptr),
+            dst->name, b_slot, prep_wait_id)) {
         return false;
     }
 
     ctx->pending_npu_jobs.push_back({
-        job_id, slot, M, N, K, tm_core, cpu_unpack_f32, scale_a_buf, dst
+        job_id, prep_wait_id, slot, b_slot, M, N, K, tm_core, cpu_unpack_f32, scale_a_buf, dst, src1
     });
     return true;
 #endif

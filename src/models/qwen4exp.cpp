@@ -1797,16 +1797,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
-    // indexer reads the same block input as q/k/v; no cache or no ratio means dense
-    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
-
-    ggml_tensor * sel_rows = nullptr;
-    ggml_tensor * sel = nullptr;
-    if (qsa) {
-        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
-    }
-
-    // Each query head packs the query and gate together.
+    // Schedule Kcur/Vcur (Q8_0, 512x2048) before QSA indexer during large PP (>= 1024)
+    // so XDNA1 NPU can compute both asynchronously (sharing one packed B) while GPU runs QSA + Qcur_full.
     auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
             n_embd_head * 2, n_head,
             n_embd_head,     n_head_kv,
@@ -1815,6 +1807,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur_full, "Qcur_full", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
+
+    if (n_tokens >= 1024) {
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
+    // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+
+    ggml_tensor * sel_rows = nullptr;
+    ggml_tensor * sel = nullptr;
+    if (qsa) {
+        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
+    }
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
@@ -2033,7 +2039,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // Schedule shared-expert up/gate projections before MoE during large PP so NPU can compute
     // them asynchronously while GPU executes the 31ms MoE block (also shares cur's Hadamard transform!).
     const bool overlap_shexp =
-        cur->ne[1] >= 2048 &&
+        cur->ne[1] >= 1024 &&
         model.layers[il].ffn_up_shexp != nullptr &&
         model.layers[il].ffn_gate_shexp != nullptr &&
         model.layers[il].ffn_down_shexp != nullptr &&

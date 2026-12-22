@@ -65,7 +65,9 @@ bool ggml_vk_npu_int8_enqueue(
     void *   vk_c_ptr,
     const float * scale_a_ptr,
     const float * scale_b_ptr,
-    const char * debug_name);
+    const char * debug_name,
+    int      b_slot = -1,
+    uint64_t prep_wait_id = 0);
 
 // Waits until all enqueued NPU jobs have finished (called from ggml_vk_synchronize).
 void ggml_vk_npu_int8_synchronize();
