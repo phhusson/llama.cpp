@@ -2444,6 +2444,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
             case LLM_ARCH_QWEN4EXP:
+            case LLM_ARCH_NEMOCHONK:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2459,6 +2460,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+                "ffn_latent_down", "ffn_latent_up",
                 "hc_attn_up", "hc_ffn_up",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
