@@ -541,6 +541,14 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         }
     }
 
+    // D4_INT8/E8_INT8 have no MMQ kernel; chunk ne2 <= 64 via MMVQ to keep CUDA graphs & async execution
+    if ((src0->type == GGML_TYPE_D4_INT8 || src0->type == GGML_TYPE_E8_INT8) &&
+            dst->ne[2] <= 64 &&
+            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+            (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16)) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
         return false;
     }
@@ -602,6 +610,27 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        if ((src0->type == GGML_TYPE_D4_INT8 || src0->type == GGML_TYPE_E8_INT8) && ne2 <= 64) {
+            for (int64_t tok0 = 0; tok0 < ne2; tok0 += MMVQ_MAX_BATCH_SIZE) {
+                const int64_t chunk = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne2 - tok0);
+
+                ggml_tensor src1_sub = *src1;
+                src1_sub.ne[2] = chunk;
+                src1_sub.data  = (char *) src1->data + tok0 * nb12;
+
+                ggml_tensor ids_sub = *ids;
+                ids_sub.ne[1] = chunk;
+                ids_sub.data  = (char *) ids->data + tok0 * ids->nb[1];
+
+                ggml_tensor dst_sub = *dst;
+                dst_sub.ne[2] = chunk;
+                dst_sub.data  = (char *) dst->data + tok0 * nb2;
+
+                ggml_cuda_mul_mat_vec_q(ctx, src0, &src1_sub, &ids_sub, &dst_sub, nullptr);
+            }
             return false;
         }
 

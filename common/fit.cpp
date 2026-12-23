@@ -285,6 +285,8 @@ static void common_params_fit_impl(
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    llama_model_ptr   tgt_model_for_extra;
+    llama_context_ptr tgt_ctx_for_extra;
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
@@ -300,7 +302,26 @@ static void common_params_fit_impl(
             uint32_t nct_extra = 0;
             uint32_t nex_extra = 0;
 
-            extra->cparams->n_ctx = cparams->n_ctx;
+            llama_context_params extra_cparams = *extra->cparams;
+            extra_cparams.n_ctx = cparams->n_ctx;
+
+            if (extra_cparams.ctx_other == nullptr) {
+                if (!tgt_ctx_for_extra) {
+                    common_fit_log_scope log_scope(log_level);
+                    llama_model_params tgt_mparams = *mparams;
+                    tgt_mparams.no_alloc  = true;
+                    tgt_mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+                    tgt_model_for_extra.reset(common_model_load(paths_model, tgt_mparams));
+                    if (tgt_model_for_extra) {
+                        llama_context_params tgt_cparams = *cparams;
+                        tgt_cparams.n_ctx    = std::max<uint32_t>(32, cparams->n_batch);
+                        tgt_cparams.n_batch  = std::min<uint32_t>(tgt_cparams.n_ctx, std::max<uint32_t>(32, cparams->n_batch));
+                        tgt_cparams.n_ubatch = std::min<uint32_t>(tgt_cparams.n_batch, std::max<uint32_t>(32, cparams->n_ubatch));
+                        tgt_ctx_for_extra.reset(llama_init_from_model(tgt_model_for_extra.get(), tgt_cparams));
+                    }
+                }
+                extra_cparams.ctx_other = tgt_ctx_for_extra.get();
+            }
 
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
@@ -308,7 +329,7 @@ static void common_params_fit_impl(
             dmds_t measured;
             try {
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    extra->paths_model, extra->mparams, &extra_cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());

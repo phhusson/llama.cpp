@@ -235,10 +235,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     };
 
     // DFlash2 "block_readout" post-block tap mode (env override for A/B verification):
-    //   0 (default): hc_head_read @ streams (learned 4-stream readout, unnormalized)
+    //   0 (default): next-layer normalized readout (read(layers[il].hc_attn_read, attn_norm) for il < n_layer,
+    //                and read(hc_head_read, output_norm) at n_layer) -- reuses cur/out with zero extra ops
     //   1: stream mean (sum_rows(streams) / n_stream)
-    //   2: next-layer hc_attn_read @ streams (hc_head_read at final layer)
+    //   2: unnormalized next-layer hc_attn_read @ streams (hc_head_read at final layer)
     //   3: stream sum (sum_rows(streams))
+    //   4: unnormalized hc_head_read @ streams
     static const int nemochonk_tap_mode = []() {
         const char * env = std::getenv("LLAMA_NEMOCHONK_TAP_MODE");
         return env ? std::atoi(env) : 0;
@@ -247,6 +249,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+        if (nemochonk_tap_mode == 0 && il > 0 &&
+                (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+        }
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
@@ -273,7 +280,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         cb(streams, "l_out", il);
 
         const int tap_idx = il + 1;
-        if ((size_t) tap_idx < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[tap_idx]) {
+        if (nemochonk_tap_mode != 0 &&
+                (size_t) tap_idx < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[tap_idx]) {
             ggml_tensor * tap = nullptr;
             if (nemochonk_tap_mode == 1) {
                 tap = ggml_reshape_2d(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, streams), 1.0f / (float) n_stream), n_embd, n_tokens);
@@ -290,7 +298,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             ggml_build_forward_expand(gf, res->t_layer_inp[tap_idx]);
         }
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    auto * out = read(model.hc_head_read, model.output_norm, -1);
+    if (nemochonk_tap_mode == 0 &&
+            (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        res->t_layer_inp[n_layer] = out;
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+    }
+    return out;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
