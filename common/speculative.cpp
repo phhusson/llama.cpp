@@ -91,6 +91,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-dfly2",    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -4334,6 +4335,148 @@ const char * common_speculative_all_types_str() {
     return all_types_str.c_str();
 }
 
+// =============================================================================
+// DFly2-KV v2 (R2-Lean-445M) zero-KV speculative decoding implementation
+// =============================================================================
+struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
+    common_params_speculative_draft params;
+    int32_t block_size = 8;
+    int32_t n_embd_h4  = 0;
+
+    std::vector<std::vector<float>> verify_h4;
+    std::vector<int32_t>            verify_rows;
+    std::vector<llama_pos>          verify_pos_first;
+    std::vector<std::vector<float>> pending_h4;
+    std::vector<llama_pos>          pending_pos;
+
+    common_speculative_impl_draft_dfly2(const common_params_speculative & params_in, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2, n_seq, params_in.draft.n_max)
+        , params(params_in.draft)
+    {
+        auto * ctx_dft = this->params.ctx_dft;
+        auto * ctx_tgt = this->params.ctx_tgt;
+        if (!ctx_dft || !ctx_tgt) {
+            throw std::runtime_error("draft-dfly2 requires both target and draft contexts");
+        }
+        const llama_model * model_dft = llama_get_model(ctx_dft);
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
+
+        char buf[64];
+        if (llama_model_meta_val_str(model_dft, "dfly2.block_size", buf, sizeof(buf)) >= 0) {
+            block_size = std::max(2, std::atoi(buf));
+        }
+        this->n_max = std::min(this->params.n_max, block_size - 1);
+        this->params.n_max = this->n_max;
+
+        n_embd_h4 = llama_model_n_embd_out(model_tgt);
+        // Enable pre-mixer HC4 h_nextn capture (unmasked, all tokens) + QSA selected row capture on target!
+        llama_set_embeddings_nextn(ctx_tgt, true, false);
+        llama_set_capture_qsa_sel_rows(ctx_tgt, true);
+
+        verify_h4.resize(n_seq);
+        verify_rows.assign(n_seq, 0);
+        verify_pos_first.assign(n_seq, -1);
+        pending_h4.resize(n_seq);
+        pending_pos.assign(n_seq, -1);
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            pending_h4[s].assign((size_t) n_embd_h4, 0.0f);
+        }
+
+        SPC_INF("draft-dfly2 initialized: block_size=%d, n_max=%d, h4_dim=%d (0 B/tok draft KV)\n",
+                block_size, this->n_max, n_embd_h4);
+    }
+
+    ~common_speculative_impl_draft_dfly2() override {
+        if (params.ctx_tgt) {
+            llama_set_capture_qsa_sel_rows(params.ctx_tgt, false);
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        verify_h4[seq_id].clear();
+        verify_rows[seq_id] = 0;
+        verify_pos_first[seq_id] = -1;
+        std::fill(pending_h4[seq_id].begin(), pending_h4[seq_id].end(), 0.0f);
+        pending_pos[seq_id] = -1;
+    }
+
+    bool process(const common_batch & batch_in) override {
+        if (batch_in.tokens.empty()) {
+            return true;
+        }
+        const float * h_all = llama_get_embeddings_nextn(params.ctx_tgt);
+        if (!h_all) {
+            return false;
+        }
+
+        std::vector<int32_t> i_beg(n_seq, -1);
+        std::vector<int32_t> i_end(n_seq, -1);
+        for (size_t i = 0; i < batch_in.tokens.size(); ++i) {
+            const llama_seq_id sid = batch_in.tokens[i].seq_id;
+            if (sid < 0 || sid >= (llama_seq_id) n_seq) {
+                continue;
+            }
+            if (i_beg[sid] < 0) {
+                i_beg[sid] = (int32_t) i;
+            }
+            i_end[sid] = (int32_t) i;
+        }
+
+        const size_t row_bytes = (size_t) n_embd_h4 * sizeof(float);
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            const int32_t beg = i_beg[sid];
+            const int32_t end = i_end[sid];
+            if (beg < 0 || end < 0) {
+                continue;
+            }
+            const int32_t n_rows = end - beg + 1;
+            verify_pos_first[sid] = batch_in.tokens[beg].pos[0];
+            verify_rows[sid]      = n_rows;
+            verify_h4[sid].resize((size_t) n_rows * (size_t) n_embd_h4);
+            std::memcpy(verify_h4[sid].data(), h_all + (size_t) beg * (size_t) n_embd_h4, row_bytes * (size_t) n_rows);
+
+            pending_pos[sid] = batch_in.tokens[end].pos[0];
+            std::memcpy(pending_h4[sid].data(), h_all + (size_t) end * (size_t) n_embd_h4, row_bytes);
+        }
+        return true;
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const int32_t n_rows = verify_rows[seq_id];
+        if (n_rows <= 0) {
+            return;
+        }
+        const int32_t i_g = std::min<int32_t>(n_accepted, n_rows - 1);
+        pending_pos[seq_id] = verify_pos_first[seq_id] + i_g;
+        std::memcpy(pending_h4[seq_id].data(),
+                    verify_h4[seq_id].data() + (size_t) i_g * (size_t) n_embd_h4,
+                    (size_t) n_embd_h4 * sizeof(float));
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        std::vector<llama_token> tmp((size_t) std::max(1, n_max));
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            auto & dp = dparams.at(sid);
+            if (!dp.drafting || pending_pos[sid] < 0) {
+                continue;
+            }
+            const llama_pos anchor_pos = pending_pos[sid] + 1;
+            const int32_t n_gen = llama_dfly2_draft_block(
+                    params.ctx_dft, sid, dp.id_last, anchor_pos,
+                    pending_h4[sid].data(), n_max, tmp.data());
+            if (n_gen >= params.n_min) {
+                dp.result->assign(tmp.begin(), tmp.begin() + n_gen);
+            }
+        }
+    }
+};
+
 std::string common_speculative_type_to_str(common_speculative_type type) {
     switch (type) {
         case COMMON_SPECULATIVE_TYPE_NONE:           return "none";
@@ -4344,6 +4487,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:    return "draft-dfly2";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -4435,6 +4579,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -4610,7 +4755,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
         });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
@@ -4729,9 +4875,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         // the DFlash family types share the draft context, so one run uses at most one of them
         const uint32_t dflash_configs = enabled_configs & (
                 (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |
-                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR));
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) |
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2));
         if (dflash_configs & (dflash_configs - 1)) {
-            throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
+            throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark, draft-lilicorr and draft-dfly2 cannot be combined");
         }
 
         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
@@ -4741,7 +4888,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -4758,6 +4905,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,    params.draft.ctx_dft != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -4781,17 +4929,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2: {
                 common_speculative_type type_model = COMMON_SPECULATIVE_TYPE_NONE;
                 switch (llama_model_dflash_variant(llama_get_model(config.params.draft.ctx_dft))) {
                     case LLAMA_DFLASH_VARIANT_DFLASH:   type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;   break;
                     case LLAMA_DFLASH_VARIANT_DFLASH2:  type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;  break;
                     case LLAMA_DFLASH_VARIANT_DSPARK:   type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;   break;
                     case LLAMA_DFLASH_VARIANT_LILICORR: type_model = COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR; break;
+                    case LLAMA_DFLASH_VARIANT_DFLY2:    type_model = COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;    break;
                     case LLAMA_DFLASH_VARIANT_NONE:     break;
                 }
                 if (type_model == COMMON_SPECULATIVE_TYPE_NONE) {
-                    throw std::runtime_error(string_format("--spec-type %s requires a DFlash draft model",
+                    throw std::runtime_error(string_format("--spec-type %s requires a DFlash/DFly2 draft model",
                             common_speculative_type_to_str(config.type).c_str()));
                 }
 
@@ -4810,6 +4960,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                         break;
                     case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_lilicorr>(config.params, n_seq));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:
+                        impls.push_back(std::make_unique<common_speculative_impl_draft_dfly2>(config.params, n_seq));
                         break;
                     default:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));

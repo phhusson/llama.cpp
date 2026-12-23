@@ -236,6 +236,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_DFLY2    = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -702,6 +703,20 @@ extern "C" {
 
     // the DFlash variant the model loader picked from the head of the draft
     LLAMA_API enum llama_dflash_variant llama_model_dflash_variant(const struct llama_model * model);
+
+    LLAMA_API void llama_set_capture_qsa_sel_rows(struct llama_context * ctx, bool value);
+
+    // DFly2-KV v2 (R2-Lean-445M) zero-KV block-parallel + Stage C attentive-correction drafting.
+    // prev_h4 is [input_hc_count * n_embd] F32 pre-mixer HC state at anchor_pos - 1.
+    // Returns number of drafted tokens written to out_tokens (up to n_draft_max).
+    LLAMA_API int32_t llama_dfly2_draft_block(
+            struct llama_context * ctx_dft,
+            llama_seq_id           seq_id,
+            llama_token            anchor_token,
+            llama_pos              anchor_pos,
+            const float          * prev_h4,
+            int32_t                n_draft_max,
+            llama_token          * out_tokens);
 
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head

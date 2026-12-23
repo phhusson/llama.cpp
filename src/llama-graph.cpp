@@ -1646,6 +1646,7 @@ void llm_graph_result::reset() {
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+    t_qsa_sel_rows.clear();
 
     t_sampled.clear();
     t_sampled_probs.clear();

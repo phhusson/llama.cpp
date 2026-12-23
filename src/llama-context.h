@@ -98,6 +98,12 @@ struct llama_context {
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
+    void set_capture_qsa_sel_rows(bool value) { capture_qsa_sel_rows = value; }
+    const std::vector<int32_t> * get_qsa_sel_rows(int il) const {
+        auto it = qsa_sel_rows_last.find(il);
+        return (it != qsa_sel_rows_last.end() && !it->second.empty()) ? &it->second : nullptr;
+    }
+
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
 
@@ -520,6 +526,9 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    bool capture_qsa_sel_rows = false;
+    std::unordered_map<int, std::vector<int32_t>> qsa_sel_rows_last;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

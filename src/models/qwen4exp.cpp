@@ -1631,6 +1631,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
         cb(*sel_rows, "indexer_sel_rows", il);
+        if (il == 23 || il == 27 || il == 31 || il == 35 || il == 39) {
+            ggml_set_output(*sel_rows);
+            res->t_qsa_sel_rows[il] = *sel_rows;
+        }
 
         ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
@@ -1651,6 +1655,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
+        // Expose last token's selected KV row indices for DFly2 zero-KV draft attention ([n_sel, 1], ~8 KB)
+        if (il == 23 || il == 27 || il == 31 || il == 35 || il == 39) {
+            ggml_tensor * top_k_last = ggml_view_1d(ctx0, top_k, n_top_pool, (size_t) (n_tokens - 1) * top_k->nb[1]);
+            ggml_tensor * tail_last  = ggml_view_1d(ctx0, inp_kpool->tail_idxs, inp_kpool->tail_idxs->ne[0], (size_t) (n_tokens - 1) * inp_kpool->tail_idxs->nb[1]);
+            ggml_tensor * sel_idx    = ggml_get_rows(ctx0, inp_kpool->pool_idxs, top_k_last); // [kpool, n_top_pool]
+            sel_idx = ggml_reshape_1d(ctx0, sel_idx, kpool*n_top_pool);
+            sel_idx = ggml_concat(ctx0, sel_idx, tail_last, 0); // [n_sel]
+            sel_idx = ggml_reshape_2d(ctx0, sel_idx, sel_idx->ne[0], 1);
+            ggml_set_output(sel_idx);
+            ggml_build_forward_expand(gf, sel_idx);
+            res->t_qsa_sel_rows[il] = sel_idx;
+        }
+
         return sel;
     }
 
@@ -1662,7 +1679,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     const int64_t n_sel = sel_idx->ne[0];
     GGML_ASSERT(n_sel == inp_kpool->n_sel);
 
+    ggml_set_output(sel_idx);
     ggml_build_forward_expand(gf, sel_idx);
+    res->t_qsa_sel_rows[il] = sel_idx;
 
     // TODO: figure out to reduce the large copmute buffer that this creates
 

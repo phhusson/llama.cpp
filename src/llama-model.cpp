@@ -395,6 +395,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_eagle3(params);
         case LLM_ARCH_DFLASH:
             return new llama_model_dflash(params);
+        case LLM_ARCH_DFLY2:
+            return new llama_model_dfly2(params);
         case LLM_ARCH_MIMO2:
             return new llama_model_mimo2(params);
         case LLM_ARCH_KIMI_LINEAR:
@@ -3237,6 +3239,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     if (arch == LLM_ARCH_LFM3 && !hparams.causal_attn) {
         return nullptr;
     }
+    if (arch == LLM_ARCH_DFLY2) {
+        return nullptr;
+    }
 
     switch (arch) {
         // Models that need specific instantiation should be handled in the
@@ -3937,6 +3942,9 @@ int32_t llama_model_n_layer_swa(const llama_model * model) {
 }
 
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
+    if (model && model->arch == LLM_ARCH_DFLY2) {
+        return LLAMA_DFLASH_VARIANT_DFLY2;
+    }
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {
         return LLAMA_DFLASH_VARIANT_NONE;
@@ -4186,6 +4194,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KOLIBRI1:
         case LLM_ARCH_DOMYN_EDGE:
         case LLM_ARCH_COHERE_ASR_V2:
+        case LLM_ARCH_DFLY2:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:

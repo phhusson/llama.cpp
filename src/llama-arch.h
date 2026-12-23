@@ -181,6 +181,7 @@ enum llm_arch {
     LLM_ARCH_EAGLE3,
     LLM_ARCH_MINIMAX_M3,
     LLM_ARCH_DFLASH,
+    LLM_ARCH_DFLY2,
     LLM_ARCH_NANBEIGE,
     LLM_ARCH_QWEN3TTS,
     LLM_ARCH_POCKETTTS,
@@ -1018,8 +1019,11 @@ struct LLM_TN_IMPL {
     const char * const suffix;
     const int bid;
     const int xid;
+    const std::string custom_name;
 
     LLM_TN_IMPL(llm_arch arch, llm_tensor tensor, const char * suffix, int bid, int xid);
+    LLM_TN_IMPL(llm_arch arch, llm_tensor tensor, std::string custom_name, int bid = -1)
+        : arch(arch), tensor(tensor), suffix("weight"), bid(bid), xid(-1), custom_name(std::move(custom_name)) {}
 
     std::string str() const;
 

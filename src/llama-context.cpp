@@ -252,10 +252,10 @@ llama_context::llama_context(
     ctx_parent = params.ctx_other;
 
     // TODO: more generic
-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.arch == LLM_ARCH_DFLY2) {
         if (params.ctx_other == nullptr) {
             // TODO: change from runtime_error to llama_exception to avoid printing error message
-            throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
+            throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
         }
 
         cparams.ctx_other = params.ctx_other;
@@ -2816,6 +2816,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
+            }
+        }
+
+        if (capture_qsa_sel_rows && !res->t_qsa_sel_rows.empty()) {
+            for (const auto & kv : res->t_qsa_sel_rows) {
+                ggml_tensor * t = kv.second;
+                if (t && t->type == GGML_TYPE_I32 && t->ne[0] > 0 && t->ne[1] > 0) {
+                    ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                    if (b) {
+                        auto & dst = qsa_sel_rows_last[kv.first];
+                        dst.resize((size_t) t->ne[0]);
+                        const size_t last_col_off = (size_t) (t->ne[1] - 1) * t->nb[1];
+                        ggml_backend_tensor_get_async(b, t, dst.data(), last_col_off, (size_t) t->ne[0] * sizeof(int32_t));
+                    }
+                }
             }
         }
 
@@ -5619,4 +5634,10 @@ llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const stru
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_set_capture_qsa_sel_rows(struct llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_capture_qsa_sel_rows(value);
+    }
 }

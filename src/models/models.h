@@ -1738,6 +1738,82 @@ struct llama_model_dflash : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_dfly2 : public llama_model_base {
+    llama_model_dfly2(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    uint32_t block_size          = 8;
+    uint32_t hc_count            = 3;
+    uint32_t hc_lowrank          = 192;
+    uint32_t input_hc_count      = 4;
+    uint32_t b3_adapter_rank     = 256;
+    uint32_t correction_kv_layer = 39;
+    uint32_t hc_inter_size       = 4096;
+    bool     block_gated         = true;
+    std::vector<uint32_t> target_kv_layers;
+
+    struct stage_a_t {
+        ggml_tensor * slot0_gate             = nullptr; // [H, hc_count]
+        ggml_tensor * mask_emb               = nullptr; // [H, hc_count, block_size-1]
+        ggml_tensor * slot_gate              = nullptr; // [H, hc_count, block_size-1]
+        ggml_tensor * pre_fc_norm_embedding  = nullptr; // [H]
+        ggml_tensor * pre_fc_norm_hidden     = nullptr; // [input_hc_count * H]
+        ggml_tensor * fc_embedding           = nullptr; // [H, H]
+        ggml_tensor * fc_hidden              = nullptr; // [H, H]
+        ggml_tensor * b3_down                = nullptr; // [H, b3_rank]
+        ggml_tensor * b3_up                  = nullptr; // [b3_rank, hc_count * H]
+    } stage_a;
+
+    struct hc_t {
+        ggml_tensor * hc_norm                = nullptr; // [hc_count * H]
+        ggml_tensor * mix_down               = nullptr; // [hc_count * H, hc_lowrank]
+        ggml_tensor * mix_up                 = nullptr; // [hc_lowrank, hc_count * H]
+        ggml_tensor * block_inject           = nullptr; // [hc_count * H, hc_count]
+    };
+
+    struct layer_t {
+        hc_t          attn_hc;
+        ggml_tensor * q_proj                 = nullptr; // [H, n_head * head_dim * 2]
+        ggml_tensor * k_proj                 = nullptr; // [H, n_head_kv * head_dim]
+        ggml_tensor * v_proj                 = nullptr; // [H, n_head_kv * head_dim]
+        ggml_tensor * o_proj                 = nullptr; // [n_head * head_dim, H]
+        ggml_tensor * q_norm                 = nullptr; // [head_dim]
+        ggml_tensor * k_norm                 = nullptr; // [head_dim]
+        hc_t          mlp_hc;
+        ggml_tensor * gate_proj              = nullptr; // [H, n_ff]
+        ggml_tensor * up_proj                = nullptr; // [H, n_ff]
+        ggml_tensor * down_proj              = nullptr; // [n_ff, H]
+    };
+    std::vector<layer_t> dfly_layers;
+
+    hc_t final_hc_mixer;
+
+    struct stage_c_t {
+        ggml_tensor * hidden_hc_norm         = nullptr; // [hc_count * H]
+        ggml_tensor * hidden_base_norm       = nullptr; // [H]
+        ggml_tensor * embed_norm             = nullptr; // [H]
+        ggml_tensor * gate_proj_h            = nullptr; // [hc_count * H, inter]
+        ggml_tensor * up_proj_h              = nullptr; // [hc_count * H, inter]
+        ggml_tensor * gate_proj_e            = nullptr; // [H, inter]
+        ggml_tensor * up_proj_e              = nullptr; // [H, inter]
+        ggml_tensor * down_proj              = nullptr; // [inter, H]
+        ggml_tensor * attn_q_in              = nullptr; // [2*H, n_head * head_dim]
+        ggml_tensor * attn_q_norm            = nullptr; // [head_dim]
+        ggml_tensor * attn_o_proj            = nullptr; // [n_head * head_dim, H]
+        ggml_tensor * attn_k_blk_proj        = nullptr; // [2*H, n_head_kv * head_dim]
+        ggml_tensor * attn_v_blk_proj        = nullptr; // [2*H, n_head_kv * head_dim]
+        ggml_tensor * attn_k_blk_norm        = nullptr; // [head_dim]
+        ggml_tensor * attn_block_sink        = nullptr; // [n_head]
+        ggml_tensor * attn_block_rel_bias    = nullptr; // [16, n_head]
+        ggml_tensor * attn_block_gate_bias   = nullptr; // [16, n_head]
+        ggml_tensor * attn_block_gate        = nullptr; // [2*H, n_head]
+    } stage_c;
+
+    ggml_tensor * final_out_norm             = nullptr; // [H]
+};
+
 // Shared quantized coarse LM head cache for 2-stage shortlist decoding (target + DFlash/DFlash2)
 ggml_tensor * llama_get_2stage_coarse_head(ggml_tensor * orig, ggml_type qtype);
 int64_t       llama_dflash_2stage_head_k();
