@@ -901,21 +901,23 @@ class DFlashModel(Qwen3Model):
         self._target_is_qwen4 = False
         self._target_is_qwen4_moe = False
         if self.target_model_dir is not None:
-            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-            from . import get_model_class
-            self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
-            self._target_is_inkling2 = target_arch.startswith("Inkling2")
-            self._target_is_qwen4_moe = target_arch.startswith("Qwen4Moe")  # Qwen4-35B-A3B, not Qwen3.8-Flash-Next
-            if self._target_is_inkling2:
-                # the target GGUF keeps only the tokenizer rows of the padded vocab
-                target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
-                self.hparams["vocab_size"] = target_hparams["unpadded_vocab_size"]
-                self.hparams["eos_token_id"] = target_hparams["eos_token_id"]
-                # the loop core runs num_passes times, other looping targets need their own visit count
-                self._target_n_visits = target_hparams["num_hidden_layers"]
-                if (loop := target_hparams.get("loop_config")) is not None:
-                    self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
+            target_is_mistral = (self.target_model_dir / "params.json").is_file() and not (self.target_model_dir / "config.json").is_file()
+            if not target_is_mistral:
+                target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+                target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+                from . import get_model_class
+                self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
+                self._target_is_inkling2 = target_arch.startswith("Inkling2")
+                self._target_is_qwen4_moe = target_arch.startswith("Qwen4Moe")  # Qwen4-35B-A3B, not Qwen3.8-Flash-Next
+                if self._target_is_inkling2:
+                    # the target GGUF keeps only the tokenizer rows of the padded vocab
+                    target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
+                    self.hparams["vocab_size"] = target_hparams["unpadded_vocab_size"]
+                    self.hparams["eos_token_id"] = target_hparams["eos_token_id"]
+                    # the loop core runs num_passes times, other looping targets need their own visit count
+                    self._target_n_visits = target_hparams["num_hidden_layers"]
+                    if (loop := target_hparams.get("loop_config")) is not None:
+                        self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
 
     def set_vocab(self):
         if self.target_model_dir is None:
@@ -927,20 +929,22 @@ class DFlashModel(Qwen3Model):
         original_dir = self.dir_model
         self.dir_model = self.target_model_dir
 
-        # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
-        # own tokenizer logic, not the Qwen default).
-        from . import get_model_class
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
-            target_hparams = json.load(f)
-        target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
-
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+        # Reuse the target model's own vocab handler (e.g. Gemma-4 or Mistral/NemoChonk tekken).
+        target_is_mistral = (self.target_model_dir / "params.json").is_file() and not (self.target_model_dir / "config.json").is_file()
+        if target_is_mistral:
+            self._set_vocab_mistral()
         else:
-            super().set_vocab()
+            from . import get_model_class
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            target_cls = get_model_class(target_arch)
+
+            if target_cls is not type(self):
+                if target_arch == "NemotronHForCausalLM":
+                    setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            else:
+                super().set_vocab()
 
         self.dir_model = original_dir
 
@@ -993,10 +997,12 @@ class DFlashModel(Qwen3Model):
         )
         if embedding_scale is None and self.target_model_dir is not None:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
-            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
-                target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
-                embedding_scale = target_hparams["hidden_size"] ** 0.5
+            target_is_mistral = (self.target_model_dir / "params.json").is_file() and not (self.target_model_dir / "config.json").is_file()
+            if not target_is_mistral:
+                target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+                if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
+                    target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
+                    embedding_scale = target_hparams["hidden_size"] ** 0.5
         if embedding_scale is not None:
             self.gguf_writer.add_embedding_scale(float(embedding_scale))
 
@@ -1102,7 +1108,7 @@ class DFlashModel(Qwen3Model):
         yield embedding_name, embeddings
 
     def _target_uses_mrope(self) -> bool:
-        if self.target_model_dir is None:
+        if self.target_model_dir is None or not (self.target_model_dir / "config.json").is_file():
             return False
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             cfg = json.load(f)
