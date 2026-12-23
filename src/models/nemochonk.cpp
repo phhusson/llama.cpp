@@ -2,6 +2,8 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -214,6 +216,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
     auto * x = build_inp_embd(model.tok_embd);
 
+    if (!cparams.embeddings_layer_inp.empty() && cparams.embeddings_layer_inp[0]) {
+        res->t_layer_inp[0] = x;
+        cb(res->t_layer_inp[0], "layer_inp", 0);
+        ggml_build_forward_expand(gf, res->t_layer_inp[0]);
+    }
+
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
@@ -225,6 +233,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
+
+    // DFlash2 "block_readout" post-block tap mode (env override for A/B verification):
+    //   0 (default): hc_head_read @ streams (learned 4-stream readout, unnormalized)
+    //   1: stream mean (sum_rows(streams) / n_stream)
+    //   2: next-layer hc_attn_read @ streams (hc_head_read at final layer)
+    //   3: stream sum (sum_rows(streams))
+    static const int nemochonk_tap_mode = []() {
+        const char * env = std::getenv("LLAMA_NEMOCHONK_TAP_MODE");
+        return env ? std::atoi(env) : 0;
+    }();
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
@@ -253,6 +271,24 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+
+        const int tap_idx = il + 1;
+        if ((size_t) tap_idx < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[tap_idx]) {
+            ggml_tensor * tap = nullptr;
+            if (nemochonk_tap_mode == 1) {
+                tap = ggml_reshape_2d(ctx0, ggml_scale(ctx0, ggml_sum_rows(ctx0, streams), 1.0f / (float) n_stream), n_embd, n_tokens);
+            } else if (nemochonk_tap_mode == 2) {
+                ggml_tensor * rw = (il + 1 < n_layer) ? model.layers[il + 1].hc_attn_read : model.hc_head_read;
+                tap = ggml_reshape_2d(ctx0, build_lora_mm(rw, streams), n_embd, n_tokens);
+            } else if (nemochonk_tap_mode == 3) {
+                tap = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, streams), n_embd, n_tokens);
+            } else {
+                tap = ggml_reshape_2d(ctx0, build_lora_mm(model.hc_head_read, streams), n_embd, n_tokens);
+            }
+            res->t_layer_inp[tap_idx] = tap;
+            cb(res->t_layer_inp[tap_idx], "layer_inp", tap_idx);
+            ggml_build_forward_expand(gf, res->t_layer_inp[tap_idx]);
+        }
     }
     return read(model.hc_head_read, model.output_norm, -1);
 }
