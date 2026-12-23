@@ -1467,6 +1467,46 @@ void ggml_vec_dot_d4_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const 
     const int nb = n / QK_D4_INT8;
     const block_d4_int8 * GGML_RESTRICT x = (const block_d4_int8 *) vx;
     const block_q8_0    * GGML_RESTRICT y = (const block_q8_0    *) vy;
+#if defined(__AVX2__)
+    const __m256i bit_mask = _mm256_set1_epi64x(0x8040201008040201LL);
+    const __m256i ones8    = _mm256_set1_epi8(1);
+    const __m256i ones16   = _mm256_set1_epi16(1);
+    const __m256i shuf_sb  = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dx = x[ib].d;
+        const uint8_t * sh = x[ib].shapes;
+        const uint8_t * sg = x[ib].signs;
+        for (int b32 = 0; b32 < 8; ++b32) {
+            const block_q8_0 * yb = &y[ib * 8 + b32];
+            const int g = b32 * 8;
+            const __m256i mag = _mm256_setr_epi32(
+                (int) d4_int8_grid_u32[sh[g + 0]], (int) d4_int8_grid_u32[sh[g + 1]],
+                (int) d4_int8_grid_u32[sh[g + 2]], (int) d4_int8_grid_u32[sh[g + 3]],
+                (int) d4_int8_grid_u32[sh[g + 4]], (int) d4_int8_grid_u32[sh[g + 5]],
+                (int) d4_int8_grid_u32[sh[g + 6]], (int) d4_int8_grid_u32[sh[g + 7]]);
+            uint32_t sb4;
+            memcpy(&sb4, sg + b32 * 4, 4);
+            const __m256i sb_b   = _mm256_shuffle_epi8(_mm256_set1_epi32((int) sb4), shuf_sb);
+            const __m256i is_neg = _mm256_cmpeq_epi8(_mm256_and_si256(sb_b, bit_mask), bit_mask);
+            const __m256i sign1  = _mm256_or_si256(is_neg, ones8);
+            const __m256i y32    = _mm256_loadu_si256((const __m256i *) yb->qs);
+            const __m256i y_s    = _mm256_sign_epi8(y32, sign1);
+            const __m256i p16    = _mm256_maddubs_epi16(mag, y_s);
+            const __m256i p32    = _mm256_madd_epi16(p16, ones16);
+            const __m256  d_vec  = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(yb->d));
+            acc = _mm256_fmadd_ps(d_vec, _mm256_cvtepi32_ps(p32), acc);
+        }
+    }
+    const __m128 hi = _mm256_extractf128_ps(acc, 1);
+    const __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 sum4 = _mm_add_ps(lo, hi);
+    sum4 = _mm_hadd_ps(sum4, sum4);
+    sum4 = _mm_hadd_ps(sum4, sum4);
+    *s = _mm_cvtss_f32(sum4);
+#else
     float sumf = 0.0f;
     for (int ib = 0; ib < nb; ++ib) {
         const float dx = x[ib].d;
@@ -1487,6 +1527,7 @@ void ggml_vec_dot_d4_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const 
         }
     }
     *s = sumf;
+#endif
 }
 
 void ggml_vec_dot_e8_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -1496,6 +1537,46 @@ void ggml_vec_dot_e8_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const 
     const int nb = n / QK_E8_INT8;
     const block_e8_int8 * GGML_RESTRICT x = (const block_e8_int8 *) vx;
     const block_q8_0    * GGML_RESTRICT y = (const block_q8_0    *) vy;
+#if defined(__AVX2__)
+    const __m256i bit_mask = _mm256_set1_epi64x(0x8040201008040201LL);
+    const __m256i ones8    = _mm256_set1_epi8(1);
+    const __m256i ones16   = _mm256_set1_epi16(1);
+    const __m256i shuf_sb  = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dx = x[ib].d;
+        const uint8_t * sh = x[ib].shapes;
+        const uint8_t * sg = x[ib].signs;
+        for (int b32 = 0; b32 < 8; ++b32) {
+            const block_q8_0 * yb = &y[ib * 8 + b32];
+            const int g = b32 * 4;
+            const __m256i mag = _mm256_setr_epi32(
+                (int) e8_int8_grid_u32[sh[g + 0]][0], (int) e8_int8_grid_u32[sh[g + 0]][1],
+                (int) e8_int8_grid_u32[sh[g + 1]][0], (int) e8_int8_grid_u32[sh[g + 1]][1],
+                (int) e8_int8_grid_u32[sh[g + 2]][0], (int) e8_int8_grid_u32[sh[g + 2]][1],
+                (int) e8_int8_grid_u32[sh[g + 3]][0], (int) e8_int8_grid_u32[sh[g + 3]][1]);
+            uint32_t sb4;
+            memcpy(&sb4, sg + b32 * 4, 4);
+            const __m256i sb_b   = _mm256_shuffle_epi8(_mm256_set1_epi32((int) sb4), shuf_sb);
+            const __m256i is_neg = _mm256_cmpeq_epi8(_mm256_and_si256(sb_b, bit_mask), bit_mask);
+            const __m256i sign1  = _mm256_or_si256(is_neg, ones8);
+            const __m256i y32    = _mm256_loadu_si256((const __m256i *) yb->qs);
+            const __m256i y_s    = _mm256_sign_epi8(y32, sign1);
+            const __m256i p16    = _mm256_maddubs_epi16(mag, y_s);
+            const __m256i p32    = _mm256_madd_epi16(p16, ones16);
+            const __m256  d_vec  = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(yb->d));
+            acc = _mm256_fmadd_ps(d_vec, _mm256_cvtepi32_ps(p32), acc);
+        }
+    }
+    const __m128 hi = _mm256_extractf128_ps(acc, 1);
+    const __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 sum4 = _mm_add_ps(lo, hi);
+    sum4 = _mm_hadd_ps(sum4, sum4);
+    sum4 = _mm_hadd_ps(sum4, sum4);
+    *s = _mm_cvtss_f32(sum4);
+#else
     float sumf = 0.0f;
     for (int ib = 0; ib < nb; ++ib) {
         const float dx = x[ib].d;
@@ -1516,4 +1597,5 @@ void ggml_vec_dot_e8_int8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const 
         }
     }
     *s = sumf;
+#endif
 }
