@@ -340,15 +340,13 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp",
                           merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}),
                           fp16, coopmat, coopmat2, f16acc);
-            if (tname == "d4_int8") {
-                string_to_spv(shader_name + "_" + tname + "_q8_128", "mul_mmq_cm1.comp",
-                              merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"DATA_B_Q8_128", "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}),
+            string_to_spv(shader_name + "_" + tname + "_q8_128", "mul_mmq_cm1.comp",
+                          merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"DATA_B_Q8_128", "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}),
+                          fp16, coopmat, coopmat2, f16acc);
+            if (tname == "d4_int8" && matmul_id_type == MatMulIdType::NONE) {
+                string_to_spv(shader_name + "_" + tname + "_q8_128_hc_pre", "mul_mmq_cm1.comp",
+                              merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"DATA_B_Q8_128", "1"}, {"FUSED_HC_PRE_GATED", "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}),
                               fp16, coopmat, coopmat2, f16acc);
-                if (matmul_id_type == MatMulIdType::NONE) {
-                    string_to_spv(shader_name + "_" + tname + "_q8_128_hc_pre", "mul_mmq_cm1.comp",
-                                  merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"DATA_B_Q8_128", "1"}, {"FUSED_HC_PRE_GATED", "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}),
-                                  fp16, coopmat, coopmat2, f16acc);
-                }
             }
         }
     }

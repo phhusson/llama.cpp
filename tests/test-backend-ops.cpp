@@ -133,6 +133,34 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
 
     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
+    } else if (tensor->type == GGML_TYPE_QTIP_2_5 || tensor->type == GGML_TYPE_QTIP_3_0 ||
+               tensor->type == GGML_TYPE_QTIP_1_5 || tensor->type == GGML_TYPE_QTIP_1_25) {
+        // quantize_row_qtip_*_ref is a zero-fill stub (QTIP requires Viterbi search);
+        // populate realistic non-zero scales and full-entropy random 32-bit bitstreams
+        // so both correctness tests and perf benchmarks exercise all 14-bit hash states.
+        GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
+        const size_t blck_size = ggml_blck_size(tensor->type);
+        const size_t type_size = ggml_type_size(tensor->type);
+        const size_t n_blocks  = nels / blck_size;
+        const size_t n_u32     = type_size / sizeof(uint32_t);
+        std::vector<uint32_t> dataq(n_blocks * n_u32);
+        const float scale_span = 0.005f * std::max(std::fabs(min), std::fabs(max));
+        for (size_t ib = 0; ib < n_blocks; ++ib) {
+            uint32_t s = (uint32_t)(ib * 0x9E3779B9u + 0x243F6A88u);
+            auto next_u32 = [&]() -> uint32_t {
+                s += 0x9E3779B9u;
+                uint32_t z = s;
+                z = (z ^ (z >> 16)) * 0x85EBCA6Bu;
+                z = (z ^ (z >> 13)) * 0xC2B2AE35u;
+                return z ^ (z >> 16);
+            };
+            const float d = scale_span * (0.25f + 0.75f * (float)(next_u32() & 0xFFFFu) / 65535.0f);
+            memcpy(&dataq[ib * n_u32], &d, sizeof(float));
+            for (size_t w = 1; w < n_u32; ++w) {
+                dataq[ib * n_u32 + w] = next_u32();
+            }
+        }
+        ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size() * sizeof(uint32_t));
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
 

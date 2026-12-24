@@ -1197,6 +1197,7 @@ struct block_qtip_2_5 {
 #define QUANT_R QUANT_R_QTIP_2_5
 #define QUANT_AUXF 1
 #define A_TYPE block_qtip_2_5
+#define A_TYPE_PACKED32 uint32_t
 #endif
 
 #define QUANT_K_QTIP_3_0 256
@@ -1212,6 +1213,7 @@ struct block_qtip_3_0 {
 #define QUANT_R QUANT_R_QTIP_3_0
 #define QUANT_AUXF 1
 #define A_TYPE block_qtip_3_0
+#define A_TYPE_PACKED32 uint32_t
 #endif
 
 #define QUANT_K_QTIP_1_5 256
@@ -1227,6 +1229,7 @@ struct block_qtip_1_5 {
 #define QUANT_R QUANT_R_QTIP_1_5
 #define QUANT_AUXF 1
 #define A_TYPE block_qtip_1_5
+#define A_TYPE_PACKED32 uint32_t
 #endif
 
 #define QUANT_K_QTIP_1_25 256
@@ -1242,24 +1245,65 @@ struct block_qtip_1_25 {
 #define QUANT_R QUANT_R_QTIP_1_25
 #define QUANT_AUXF 1
 #define A_TYPE block_qtip_1_25
+#define A_TYPE_PACKED32 uint32_t
 #endif
 
 #if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25)
-// 1-mul SWAR 4-nibble Irwin-Hall hash -> packed 16-bit (w0 | (w1 << 8)), both in [-120, +120]
-uint32_t qtip_hash_i8x2(uint32_t edge) {
+#if defined(QTIP_USE_LUT)
+#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0)
+// 32 KiB 14-bit QTIP hash LUT in IQ_GRID_BINDING at byte offset 32768 (16384 x uint16_t)
+layout (binding = IQ_GRID_BINDING) readonly buffer QtipGrid16 { uint16_t qtip_lut2[]; };
+
+int32_t qtip_hash_pair_i8x4(uint32_t e0, uint32_t e1) {
+    const uint16_t w0 = qtip_lut2[16384u + e0];
+    const uint16_t w1 = qtip_lut2[16384u + e1];
+    return int32_t(pack32(u16vec2(w0, w1)));
+}
+#else
+// 64 KiB 14-bit QTIP hash LUT in IQ_GRID_BINDING at byte offset 65536 (16384 x int32_t)
+layout (binding = IQ_GRID_BINDING) readonly buffer QtipGrid32 { int32_t qtip_lut4[]; };
+
+int32_t qtip_hash_i8x4(uint32_t edge) {
+    return qtip_lut4[16384u + edge];
+}
+#endif
+#else
+// 1-mul SWAR 4-nibble Irwin-Hall hash:
+// qtip_hash_s returns byte 0 = s0 in [0..60], byte 2 = s1 in [0..60],
+// where exact QTIP int8 weights are w = 4*s - 120.
+uint32_t qtip_hash_s(uint32_t edge) {
     uint32_t h = edge * 0x9E3779B9u;
     h ^= h >> 15u;
     h += h << 7u;
     h ^= h >> 11u;
     uint32_t s = (h & 0x0F0F0F0Fu) + ((h >> 4u) & 0x0F0F0F0Fu);
-    s = (s + (s >> 8u)) & 0x00FF00FFu;
-    uint32_t w = (s << 2u) + 0x00880088u;
-    return (w & 0xFFu) | ((w >> 8u) & 0xFF00u);
+    return s + (s >> 8u);
 }
 
-uint32_t qtip_hash_i8x4(uint32_t edge) {
-    return qtip_hash_i8x2(edge) | (qtip_hash_i8x2(edge ^ 0x243F6A88u) << 16u);
+uint32_t qtip_hash_u(uint32_t edge) {
+    return (qtip_hash_s(edge) << 2u) + 0x00880088u;
 }
+
+int32_t qtip_hash_pair_s_i8x4(uint32_t e0, uint32_t e1) {
+    const uint32_t s0 = qtip_hash_s(e0);
+    const uint32_t s1 = qtip_hash_s(e1);
+    return int32_t(pack32(u8vec4(uint8_t(s0), uint8_t(s0 >> 16u), uint8_t(s1), uint8_t(s1 >> 16u))));
+}
+
+int32_t qtip_hash_s_i8x4(uint32_t edge) {
+    return qtip_hash_pair_s_i8x4(edge, edge ^ 0x243F6A88u);
+}
+
+int32_t qtip_hash_pair_i8x4(uint32_t e0, uint32_t e1) {
+    const uint32_t u0 = qtip_hash_u(e0);
+    const uint32_t u1 = qtip_hash_u(e1);
+    return int32_t(pack32(u8vec4(uint8_t(u0), uint8_t(u0 >> 16u), uint8_t(u1), uint8_t(u1 >> 16u))));
+}
+
+int32_t qtip_hash_i8x4(uint32_t edge) {
+    return qtip_hash_pair_i8x4(edge, edge ^ 0x243F6A88u);
+}
+#endif
 #endif
 
 #endif // !defined(GGML_TYPES_COMP)

@@ -828,7 +828,37 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25)
 #if defined(DATA_A_QTIP_2_5)
+#define QTIP_N_U32        21u
+#define QTIP_P_MULT       4u
+#define QTIP_B_STEP       5u
+#define QTIP_B_LEAD       9u
+#define QTIP_R_NEVER_ZERO 1
+#define QTIP_FOUR_EDGES   1
+#elif defined(DATA_A_QTIP_3_0)
+#define QTIP_N_U32        25u
+#define QTIP_P_MULT       4u
+#define QTIP_B_STEP       6u
+#define QTIP_B_LEAD       8u
+#define QTIP_R_NEVER_ZERO 0
+#define QTIP_FOUR_EDGES   1
+#elif defined(DATA_A_QTIP_1_5)
+#define QTIP_N_U32        13u
+#define QTIP_P_MULT       2u
+#define QTIP_B_STEP       6u
+#define QTIP_B_LEAD       8u
+#define QTIP_R_NEVER_ZERO 0
+#define QTIP_FOUR_EDGES   0
+#elif defined(DATA_A_QTIP_1_25)
+#define QTIP_N_U32        11u
+#define QTIP_P_MULT       2u
+#define QTIP_B_STEP       5u
+#define QTIP_B_LEAD       9u
+#define QTIP_R_NEVER_ZERO 1
+#define QTIP_FOUR_EDGES   0
+#endif
+
 struct a_tile {
     int32_t qs0;
     int32_t qs1;
@@ -836,143 +866,58 @@ struct a_tile {
 };
 
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    const uint ib_k = ib_a / 8;
-    const uint ib32 = ib_a % 8;
-    const uint p0 = ib32 * 16 + iqs * 4;
-    const int b0 = int(p0 * 5u) - 9;
+    const uint ib_k = ib_a >> 3u;
     uint32_t raw;
-    if (b0 < 0) {
-        raw = data_a[ib_k].qs[0] << uint(-b0);
-    } else {
-        const uint w = uint(b0) >> 5u;
-        const uint r = uint(b0) & 31u;
-        raw = data_a[ib_k].qs[w] >> r;
-        if (r > 3u) {
-            raw |= data_a[ib_k].qs[w + 1u] << (32u - r);
-        }
-    }
-    const uint32_t e0 =  raw         & 0x3FFFu;
-    const uint32_t e1 = (raw >>  5u) & 0x3FFFu;
-    const uint32_t e2 = (raw >> 10u) & 0x3FFFu;
-    const uint32_t e3 = (raw >> 15u) & 0x3FFFu;
-    a_tile t;
-    t.qs0 = int32_t(qtip_hash_i8x2(e0) | (qtip_hash_i8x2(e1) << 16u));
-    t.qs1 = int32_t(qtip_hash_i8x2(e2) | (qtip_hash_i8x2(e3) << 16u));
-    t.d   = data_a[ib_k].d;
-    return t;
-}
+    float d;
 
-FLOAT_TYPE dot_a_tile(const a_tile t) {
-    int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
-    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
-}
+    // p.ncols is always a multiple of QUANT_K (256) and a_offset a multiple of 8,
+    // so t_idx = ((ib_a & 7) << 2) + iqs == gl_LocalInvocationID.x & 31 is loop- and
+    // row-invariant. Lane 0 (and 32 in wave64) loads base+0 == d as lo_raw, so
+    // subgroupShuffle broadcasts d via 1 ds_swizzle_b32 with zero third buffer_load.
+    const uint t_idx   = gl_LocalInvocationID.x & 31u;
+    const uint b_shift = t_idx * (QTIP_P_MULT * QTIP_B_STEP) + (32u - QTIP_B_LEAD);
+    const uint w0      = b_shift >> 5u;
+    const uint r       = b_shift & 31u;
+    const uint base    = ib_k * QTIP_N_U32;
+    const uint32_t lo_raw = data_a_packed32[base + w0];
+    const uint32_t hi_raw = data_a_packed32[base + min(w0 + 1u, QTIP_N_U32 - 1u)];
+    const uint32_t lo = (w0 != 0u) ? lo_raw : 0u;
+    const uint32_t hi = (w0 + 1u < QTIP_N_U32) ? hi_raw : 0u;
+#if defined(QTIP_USE_SUBGROUP_SHUFFLE)
+    if (gl_SubgroupSize == 32u) {
+        d = uintBitsToFloat(subgroupBroadcastFirst(lo_raw));
+    } else if (gl_SubgroupSize >= 32u && (BLOCK_SIZE % 32u) == 0u) {
+        d = uintBitsToFloat(subgroupShuffle(lo_raw, gl_SubgroupInvocationID & ~31u));
+    } else
+#endif
+    {
+        d = uintBitsToFloat(data_a_packed32[base]);
+    }
+#if QTIP_R_NEVER_ZERO
+    raw = (lo >> r) | (hi << (32u - r));
+#else
+    raw = (r == 0u) ? lo : ((lo >> r) | (hi << (32u - r)));
 #endif
 
+    a_tile t;
+#if QTIP_FOUR_EDGES
+    const uint32_t e0 = raw & 0x3FFFu;
+    const uint32_t e1 = bitfieldExtract(raw, int(QTIP_B_STEP), 14);
+    const uint32_t e2 = bitfieldExtract(raw, int(2u * QTIP_B_STEP), 14);
 #if defined(DATA_A_QTIP_3_0)
-struct a_tile {
-    int32_t qs0;
-    int32_t qs1;
-    float d;
-};
-
-a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    const uint ib_k = ib_a / 8;
-    const uint ib32 = ib_a % 8;
-    const uint p0 = ib32 * 16 + iqs * 4;
-    const int b0 = int(p0 * 6u) - 8;
-    uint32_t raw;
-    if (b0 < 0) {
-        raw = data_a[ib_k].qs[0] << uint(-b0);
-    } else {
-        const uint w = uint(b0) >> 5u;
-        const uint r = uint(b0) & 31u;
-        raw = data_a[ib_k].qs[w] >> r;
-        if (r > 0u) {
-            raw |= data_a[ib_k].qs[w + 1u] << (32u - r);
-        }
-    }
-    const uint32_t e0 =  raw         & 0x3FFFu;
-    const uint32_t e1 = (raw >>  6u) & 0x3FFFu;
-    const uint32_t e2 = (raw >> 12u) & 0x3FFFu;
-    const uint32_t e3 = (raw >> 18u) & 0x3FFFu;
-    a_tile t;
-    t.qs0 = int32_t(qtip_hash_i8x2(e0) | (qtip_hash_i8x2(e1) << 16u));
-    t.qs1 = int32_t(qtip_hash_i8x2(e2) | (qtip_hash_i8x2(e3) << 16u));
-    t.d   = data_a[ib_k].d;
-    return t;
-}
-
-FLOAT_TYPE dot_a_tile(const a_tile t) {
-    int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
-    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
-}
+    const uint32_t e3 = raw >> 18u;
+#else
+    const uint32_t e3 = bitfieldExtract(raw, int(3u * QTIP_B_STEP), 14);
 #endif
-
-#if defined(DATA_A_QTIP_1_5)
-struct a_tile {
-    int32_t qs0;
-    int32_t qs1;
-    float d;
-};
-
-a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    const uint ib_k = ib_a / 8;
-    const uint ib32 = ib_a % 8;
-    const uint p0 = ib32 * 8 + iqs * 2;
-    const int b0 = int(p0 * 6u) - 8;
-    uint32_t raw;
-    if (b0 < 0) {
-        raw = data_a[ib_k].qs[0] << uint(-b0);
-    } else {
-        const uint w = uint(b0) >> 5u;
-        const uint r = uint(b0) & 31u;
-        raw = data_a[ib_k].qs[w] >> r;
-        if (r > 12u) { raw |= data_a[ib_k].qs[w + 1u] << (32u - r); }
-    }
-    a_tile t;
-    t.qs0 = int32_t(qtip_hash_i8x4( raw        & 0x3FFFu));
-    t.qs1 = int32_t(qtip_hash_i8x4((raw >> 6u) & 0x3FFFu));
-    t.d   = data_a[ib_k].d;
-    return t;
-}
-
-FLOAT_TYPE dot_a_tile(const a_tile t) {
-    int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
-    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
-}
+    t.qs0 = qtip_hash_pair_s_i8x4(e0, e1);
+    t.qs1 = qtip_hash_pair_s_i8x4(e2, e3);
+#else
+    const uint32_t e0 = raw & 0x3FFFu;
+    const uint32_t e1 = bitfieldExtract(raw, int(QTIP_B_STEP), 14);
+    t.qs0 = qtip_hash_s_i8x4(e0);
+    t.qs1 = qtip_hash_s_i8x4(e1);
 #endif
-
-#if defined(DATA_A_QTIP_1_25)
-struct a_tile {
-    int32_t qs0;
-    int32_t qs1;
-    float d;
-};
-
-a_tile load_a_tile(const uint ib_a, const uint iqs) {
-    const uint ib_k = ib_a / 8;
-    const uint ib32 = ib_a % 8;
-    const uint p0 = ib32 * 8 + iqs * 2;
-    const int b0 = int(p0 * 5u) - 9;
-    uint32_t raw;
-    if (b0 < 0) {
-        raw = data_a[ib_k].qs[0] << uint(-b0);
-    } else {
-        const uint w = uint(b0) >> 5u;
-        const uint r = uint(b0) & 31u;
-        raw = data_a[ib_k].qs[w] >> r;
-        if (r > 13u) { raw |= data_a[ib_k].qs[w + 1u] << (32u - r); }
-    }
-    a_tile t;
-    t.qs0 = int32_t(qtip_hash_i8x4( raw        & 0x3FFFu));
-    t.qs1 = int32_t(qtip_hash_i8x4((raw >> 5u) & 0x3FFFu));
-    t.d   = data_a[ib_k].d;
+    t.d = d;
     return t;
 }
 
@@ -980,7 +925,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
     q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
     q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
-    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
+    return FLOAT_TYPE(fma(float(q_sum), cache_b_ds.x, cache_b_ds.y) * t.d);
 }
 #endif
 

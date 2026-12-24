@@ -17,6 +17,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
+// In dense WMMA-compute-bound CM1 prefill, VALU/Matrix pipes are saturated while TA/L0 is idle,
+// so the IQ_GRID_BINDING 14-bit LUT beats inline ALU hashing (+2-6% TFLOPS on full-entropy weights).
+// For MUL_MAT_ID (small active tokens/expert), dequant is memory/TA-bound so inline ALU wins.
+#ifndef MUL_MAT_ID
+#define QTIP_USE_LUT 1
+#endif
+
 #include "types.glsl"
 #ifndef MUL_MAT_ID
 #include "mul_mm_schedule.glsl"
@@ -108,7 +115,11 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
-#if defined(MUL_MAT_ID) && !(defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128))
+#if defined(DATA_B_Q8_128) && (defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8) || defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25))
+#define CM1_Q8_128 1
+#endif
+
+#if defined(MUL_MAT_ID) && !defined(CM1_Q8_128)
 #define BK_STEP 2
 #else
 #define BK_STEP 4
@@ -119,7 +130,7 @@ const uint QPITCH = BK_STEP * (BK / 4) + 4;
 shared uint32_t buf_a_qs[BM * QPITCH];
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
-#elif defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+#elif defined(CM1_Q8_128)
 shared float buf_a_d[BM];
 #else
 shared float buf_a_d[BM * BK_STEP * KSCALES];
@@ -127,7 +138,7 @@ shared float buf_a_d[BM * BK_STEP * KSCALES];
 
 // uvec4 so that the B stores and fragment loads move 16 bytes per access
 shared uvec4 buf_b_qs[BN * QPITCH / 4];
-#if defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+#if defined(CM1_Q8_128)
 shared float buf_b_d[BN];
 #else
 shared float buf_b_d[BN * BK_STEP];
@@ -353,10 +364,10 @@ void main() {
         }
 
         if (active_col_tile) {
-#if defined(DATA_A_D4_INT8) && defined(DATA_B_Q8_128)
+#if defined(CM1_Q8_128)
         {
-            // D4_INT8 has 1 float scale per 256 weights; Q8_128 has 1 fp16 scale per 128 activations.
-            // Accumulate all BK_STEP * K_SUB (8 dense / 4 MoE) INT8 WMMAs purely in int32 before scaling once!
+            // 256-weight-scale quants (D4/E8/QTIP) + Q8_128 (1 fp16 scale per 128 activations):
+            // Accumulate all BK_STEP * K_SUB INT8 WMMAs purely in int32 before scaling once!
             const uint K_SUB = BK / TK;
             coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[cms_per_row * cms_per_col];
             [[unroll]] for (uint t = 0; t < cms_per_row * cms_per_col; t++) {
@@ -547,7 +558,7 @@ void main() {
             }
 #endif // KSCALES
         }
-#endif // DATA_A_D4_INT8 && DATA_B_Q8_128
+#endif // CM1_Q8_128
         }
 
         barrier();
