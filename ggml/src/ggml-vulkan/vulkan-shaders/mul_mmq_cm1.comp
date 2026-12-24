@@ -145,7 +145,7 @@ shared int8_t cm1_kvalues[16];
 shared float sh_gate[64 * 64];
 #endif
 
-#if defined(DATA_A_QUANT_K) || defined(DATA_A_Q2_0) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4) || defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8) || defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0)
+#if defined(DATA_A_QUANT_K) || defined(DATA_A_Q2_0) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ4_XS) || defined(DATA_A_NVFP4) || defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8) || defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25)
 #define LOAD_VEC_A 8
 #else
 #define LOAD_VEC_A (4 * QUANT_R)
@@ -221,7 +221,7 @@ void main() {
     const uint ir = gl_WorkGroupID.x % blocks_m;
 #else
     const uint blocks_n = (p.N + BN - 1) / BN;
-#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8) || defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0)
+#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8) || defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25)
     const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 32;
 #else
     const uint a_panel_bytes = BM * p.K + (BM * p.K) / 16;

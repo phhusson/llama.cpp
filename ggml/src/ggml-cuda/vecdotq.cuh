@@ -1509,6 +1509,10 @@ static __device__ __forceinline__ uint32_t qtip_hash_i8x2_dev(uint32_t edge) {
     uint32_t w = (s << 2) + 0x00880088u;
     return (w & 0xFFu) | ((w >> 8) & 0xFF00u);
 }
+
+static __device__ __forceinline__ uint32_t qtip_hash_i8x4_dev(uint32_t edge) {
+    return qtip_hash_i8x2_dev(edge) | (qtip_hash_i8x2_dev(edge ^ 0x243F6A88u) << 16);
+}
 #endif
 
 static __device__ __forceinline__ float vec_dot_qtip_2_5_q8_1(
@@ -1574,6 +1578,72 @@ static __device__ __forceinline__ float vec_dot_qtip_3_0_q8_1(
         const uint32_t e3 = (raw >> 18) & 0x3FFFu;
         const int v0 = (int)(qtip_hash_i8x2_dev(e0) | (qtip_hash_i8x2_dev(e1) << 16));
         const int v1 = (int)(qtip_hash_i8x2_dev(e2) | (qtip_hash_i8x2_dev(e3) << 16));
+        const int u0 = get_int_b4(by->qs, g0 * 2 + 0);
+        const int u1 = get_int_b4(by->qs, g0 * 2 + 1);
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+    }
+
+    return bx->d * __low2float(by->ds) * (float) sumi;
+}
+
+#define VDR_QTIP_1_5_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_qtip_1_5_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_qtip_1_5 * bx = (const block_qtip_1_5 *) vbq + kbx;
+    const block_q8_1     * by = bq8_1 + iqs; // iqs = b32 in 0..7
+
+    int sumi = 0;
+#pragma unroll
+    for (int g0 = 0; g0 < 4; ++g0) {
+        const int p0 = iqs * 8 + g0 * 2;
+        const int b0 = p0 * 6 - 8;
+        uint32_t raw;
+        if (b0 < 0) {
+            raw = bx->qs[0] << (uint32_t)(-b0);
+        } else {
+            const uint32_t w = (uint32_t) b0 >> 5;
+            const uint32_t r = (uint32_t) b0 & 31u;
+            raw = bx->qs[w] >> r;
+            if (r > 12u) { raw |= bx->qs[w + 1] << (32u - r); }
+        }
+        const int v0 = (int) qtip_hash_i8x4_dev( raw       & 0x3FFFu);
+        const int v1 = (int) qtip_hash_i8x4_dev((raw >> 6) & 0x3FFFu);
+        const int u0 = get_int_b4(by->qs, g0 * 2 + 0);
+        const int u1 = get_int_b4(by->qs, g0 * 2 + 1);
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+    }
+
+    return bx->d * __low2float(by->ds) * (float) sumi;
+}
+
+#define VDR_QTIP_1_25_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_qtip_1_25_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_qtip_1_25 * bx = (const block_qtip_1_25 *) vbq + kbx;
+    const block_q8_1      * by = bq8_1 + iqs; // iqs = b32 in 0..7
+
+    int sumi = 0;
+#pragma unroll
+    for (int g0 = 0; g0 < 4; ++g0) {
+        const int p0 = iqs * 8 + g0 * 2;
+        const int b0 = p0 * 5 - 9;
+        uint32_t raw;
+        if (b0 < 0) {
+            raw = bx->qs[0] << (uint32_t)(-b0);
+        } else {
+            const uint32_t w = (uint32_t) b0 >> 5;
+            const uint32_t r = (uint32_t) b0 & 31u;
+            raw = bx->qs[w] >> r;
+            if (r > 13u) { raw |= bx->qs[w + 1] << (32u - r); }
+        }
+        const int v0 = (int) qtip_hash_i8x4_dev( raw       & 0x3FFFu);
+        const int v1 = (int) qtip_hash_i8x4_dev((raw >> 5) & 0x3FFFu);
         const int u0 = get_int_b4(by->qs, g0 * 2 + 0);
         const int u1 = get_int_b4(by->qs, g0 * 2 + 1);
         sumi = ggml_cuda_dp4a(v0, u0, sumi);

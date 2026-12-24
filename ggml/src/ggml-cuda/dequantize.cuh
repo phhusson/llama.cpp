@@ -509,6 +509,10 @@ static __device__ __forceinline__ uint32_t qtip_hash_i8x2_dev(uint32_t edge) {
     uint32_t w = (s << 2) + 0x00880088u;
     return (w & 0xFFu) | ((w >> 8) & 0xFF00u);
 }
+
+static __device__ __forceinline__ uint32_t qtip_hash_i8x4_dev(uint32_t edge) {
+    return qtip_hash_i8x2_dev(edge) | (qtip_hash_i8x2_dev(edge ^ 0x243F6A88u) << 16);
+}
 #endif
 
 static __device__ __forceinline__ uint32_t qtip_extract_14_dev(const uint32_t * qs, int b) {
@@ -547,5 +551,35 @@ static __device__ __forceinline__ void dequantize_qtip_3_0(const void * vx, cons
         const uint32_t pr = qtip_hash_i8x2_dev(qtip_extract_14_dev(x->qs, 6 * (tid * 4 + p) - 8));
         y[2 * p + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(pr & 0xFFu));
         y[2 * p + 1] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(pr >> 8));
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_qtip_1_5(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_qtip_1_5 * x = (const block_qtip_1_5 *) vx + ibs;
+    const float d = x->d;
+    dst_t * y = yy + tid * 8;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const uint32_t q4 = qtip_hash_i8x4_dev(qtip_extract_14_dev(x->qs, 6 * (tid * 2 + p) - 8));
+        y[4 * p + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)( q4        & 0xFFu));
+        y[4 * p + 1] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q4 >>  8) & 0xFFu));
+        y[4 * p + 2] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q4 >> 16) & 0xFFu));
+        y[4 * p + 3] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)( q4 >> 24));
+    }
+}
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_qtip_1_25(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_qtip_1_25 * x = (const block_qtip_1_25 *) vx + ibs;
+    const float d = x->d;
+    dst_t * y = yy + tid * 8;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const uint32_t q4 = qtip_hash_i8x4_dev(qtip_extract_14_dev(x->qs, 5 * (tid * 2 + p) - 9));
+        y[4 * p + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)( q4        & 0xFFu));
+        y[4 * p + 1] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q4 >>  8) & 0xFFu));
+        y[4 * p + 2] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)((q4 >> 16) & 0xFFu));
+        y[4 * p + 3] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)( q4 >> 24));
     }
 }

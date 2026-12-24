@@ -3907,6 +3907,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_E8_INT8:
                     case GGML_TYPE_QTIP_2_5:
                     case GGML_TYPE_QTIP_3_0:
+                    case GGML_TYPE_QTIP_1_5:
+                    case GGML_TYPE_QTIP_1_25:
                     case GGML_TYPE_BF16:
                         return true;
                     default:
@@ -3947,6 +3949,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_E8_INT8:
                     case GGML_TYPE_QTIP_2_5:
                     case GGML_TYPE_QTIP_3_0:
+                    case GGML_TYPE_QTIP_1_5:
+                    case GGML_TYPE_QTIP_1_25:
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:

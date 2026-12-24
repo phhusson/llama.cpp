@@ -1214,7 +1214,37 @@ struct block_qtip_3_0 {
 #define A_TYPE block_qtip_3_0
 #endif
 
-#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0)
+#define QUANT_K_QTIP_1_5 256
+#define QUANT_R_QTIP_1_5 1
+
+struct block_qtip_1_5 {
+    float    d;
+    uint32_t qs[12];
+};
+
+#if defined(DATA_A_QTIP_1_5)
+#define QUANT_K QUANT_K_QTIP_1_5
+#define QUANT_R QUANT_R_QTIP_1_5
+#define QUANT_AUXF 1
+#define A_TYPE block_qtip_1_5
+#endif
+
+#define QUANT_K_QTIP_1_25 256
+#define QUANT_R_QTIP_1_25 1
+
+struct block_qtip_1_25 {
+    float    d;
+    uint32_t qs[10];
+};
+
+#if defined(DATA_A_QTIP_1_25)
+#define QUANT_K QUANT_K_QTIP_1_25
+#define QUANT_R QUANT_R_QTIP_1_25
+#define QUANT_AUXF 1
+#define A_TYPE block_qtip_1_25
+#endif
+
+#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25)
 // 1-mul SWAR 4-nibble Irwin-Hall hash -> packed 16-bit (w0 | (w1 << 8)), both in [-120, +120]
 uint32_t qtip_hash_i8x2(uint32_t edge) {
     uint32_t h = edge * 0x9E3779B9u;
@@ -1225,6 +1255,10 @@ uint32_t qtip_hash_i8x2(uint32_t edge) {
     s = (s + (s >> 8u)) & 0x00FF00FFu;
     uint32_t w = (s << 2u) + 0x00880088u;
     return (w & 0xFFu) | ((w >> 8u) & 0xFF00u);
+}
+
+uint32_t qtip_hash_i8x4(uint32_t edge) {
+    return qtip_hash_i8x2(edge) | (qtip_hash_i8x2(edge ^ 0x243F6A88u) << 16u);
 }
 #endif
 
