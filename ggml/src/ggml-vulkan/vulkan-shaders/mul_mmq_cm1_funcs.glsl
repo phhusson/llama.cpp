@@ -689,6 +689,82 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_QTIP_2_5)
+
+struct block_a_prefetch {
+    uint32_t raw;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    const uint p0 = ib32 * 16 + loadr * 4;
+    const int b0 = int(p0 * 5u) - 9;
+    if (b0 < 0) {
+        blk.raw = data_a[ib_k].qs[0] << uint(-b0);
+    } else {
+        const uint w = uint(b0) >> 5u;
+        const uint r = uint(b0) & 31u;
+        uint32_t v = data_a[ib_k].qs[w] >> r;
+        if (r > 3u) { v |= data_a[ib_k].qs[w + 1u] << (32u - r); }
+        blk.raw = v;
+    }
+    blk.d = (loadr == 0) ? data_a[ib_k].d : 0.0f;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint32_t e0 =  blk.raw         & 0x3FFFu;
+    const uint32_t e1 = (blk.raw >>  5u) & 0x3FFFu;
+    const uint32_t e2 = (blk.raw >> 10u) & 0x3FFFu;
+    const uint32_t e3 = (blk.raw >> 15u) & 0x3FFFu;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr    ] = int32_t(qtip_hash_i8x2(e0) | (qtip_hash_i8x2(e1) << 16u));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr + 1] = int32_t(qtip_hash_i8x2(e2) | (qtip_hash_i8x2(e3) << 16u));
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_QTIP_3_0)
+
+struct block_a_prefetch {
+    uint32_t raw;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    const uint p0 = ib32 * 16 + loadr * 4;
+    const int b0 = int(p0 * 6u) - 8;
+    if (b0 < 0) {
+        blk.raw = data_a[ib_k].qs[0] << uint(-b0);
+    } else {
+        const uint w = uint(b0) >> 5u;
+        const uint r = uint(b0) & 31u;
+        uint32_t v = data_a[ib_k].qs[w] >> r;
+        if (r > 0u) { v |= data_a[ib_k].qs[w + 1u] << (32u - r); }
+        blk.raw = v;
+    }
+    blk.d = (loadr == 0) ? data_a[ib_k].d : 0.0f;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint32_t e0 =  blk.raw         & 0x3FFFu;
+    const uint32_t e1 = (blk.raw >>  6u) & 0x3FFFu;
+    const uint32_t e2 = (blk.raw >> 12u) & 0x3FFFu;
+    const uint32_t e3 = (blk.raw >> 18u) & 0x3FFFu;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr    ] = int32_t(qtip_hash_i8x2(e0) | (qtip_hash_i8x2(e1) << 16u));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + 2 * loadr + 1] = int32_t(qtip_hash_i8x2(e2) | (qtip_hash_i8x2(e3) << 16u));
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+
 #endif
 
 // ===== B-side: load and store =====

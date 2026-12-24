@@ -32,5 +32,7 @@
 #define GGML_TYPE_Q2_0    42u
 #define GGML_TYPE_D4_INT8 44u
 #define GGML_TYPE_E8_INT8 45u
+#define GGML_TYPE_QTIP_2_5 46u
+#define GGML_TYPE_QTIP_3_0 47u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

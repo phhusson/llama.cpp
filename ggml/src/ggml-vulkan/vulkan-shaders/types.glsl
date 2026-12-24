@@ -1183,4 +1183,49 @@ struct block_e8_int8 {
 #define A_TYPE block_e8_int8
 #endif
 
+// QTIP_2_5 (84 bytes / 256 weights = 2.625 bpw) & QTIP_3_0 (100 bytes / 256 weights = 3.125 bpw)
+#define QUANT_K_QTIP_2_5 256
+#define QUANT_R_QTIP_2_5 1
+
+struct block_qtip_2_5 {
+    float    d;
+    uint32_t qs[20];
+};
+
+#if defined(DATA_A_QTIP_2_5)
+#define QUANT_K QUANT_K_QTIP_2_5
+#define QUANT_R QUANT_R_QTIP_2_5
+#define QUANT_AUXF 1
+#define A_TYPE block_qtip_2_5
+#endif
+
+#define QUANT_K_QTIP_3_0 256
+#define QUANT_R_QTIP_3_0 1
+
+struct block_qtip_3_0 {
+    float    d;
+    uint32_t qs[24];
+};
+
+#if defined(DATA_A_QTIP_3_0)
+#define QUANT_K QUANT_K_QTIP_3_0
+#define QUANT_R QUANT_R_QTIP_3_0
+#define QUANT_AUXF 1
+#define A_TYPE block_qtip_3_0
+#endif
+
+#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0)
+// 1-mul SWAR 4-nibble Irwin-Hall hash -> packed 16-bit (w0 | (w1 << 8)), both in [-120, +120]
+uint32_t qtip_hash_i8x2(uint32_t edge) {
+    uint32_t h = edge * 0x9E3779B9u;
+    h ^= h >> 15u;
+    h += h << 7u;
+    h ^= h >> 11u;
+    uint32_t s = (h & 0x0F0F0F0Fu) + ((h >> 4u) & 0x0F0F0F0Fu);
+    s = (s + (s >> 8u)) & 0x00FF00FFu;
+    uint32_t w = (s << 2u) + 0x00880088u;
+    return (w & 0xFFu) | ((w >> 8u) & 0xFF00u);
+}
+#endif
+
 #endif // !defined(GGML_TYPES_COMP)

@@ -198,6 +198,47 @@ typedef struct {
     uint8_t signs[32];   // 256 sign bits (1 = negate)
 } block_e8_int8;
 static_assert(sizeof(block_e8_int8) == 68, "wrong e8_int8 block size/padding");
+
+// QTIP Pure-ALU Edge-Labeled Bitshift Trellis formats (4-byte aligned, zero LUTs, INT8 native)
+#define QK_QTIP_2_5 256
+typedef struct {
+    float    d;          // per-256-weight scale
+    uint32_t qs[20];     // 128 pairs x 5 bits = 640 bits (L_win=14, L_state=9, k=5)
+} block_qtip_2_5;
+static_assert(sizeof(block_qtip_2_5) == 84, "wrong qtip_2_5 block size/padding");
+
+#define QK_QTIP_3_0 256
+typedef struct {
+    float    d;          // per-256-weight scale
+    uint32_t qs[24];     // 128 pairs x 6 bits = 768 bits (L_win=14, L_state=8, V=2, k=6)
+} block_qtip_3_0;
+static_assert(sizeof(block_qtip_3_0) == 100, "wrong qtip_3_0 block size/padding");
+
+// 1-mul SWAR 4-nibble Irwin-Hall hash -> packed 16-bit (w0 in low byte, w1 in high byte), both in [-120, +120]
+static inline uint32_t ggml_qtip_hash_i8x2(uint32_t edge) {
+    uint32_t h = edge * 0x9E3779B9u;
+    h ^= h >> 15;
+    h += h << 7;
+    h ^= h >> 11;
+    uint32_t s = (h & 0x0F0F0F0Fu) + ((h >> 4) & 0x0F0F0F0Fu);
+    s = (s & 0x00FF00FFu) + ((s >> 8) & 0x00FF00FFu);
+    uint32_t w0 = ((s & 0xFFu) * 4u - 120u) & 0xFFu;
+    uint32_t w1 = ((s >> 16) * 4u - 120u) & 0xFFu;
+    return w0 | (w1 << 8);
+}
+
+static inline uint32_t ggml_qtip_extract_14(const uint32_t * qs, int bit_off) {
+    if (bit_off < 0) {
+        return (qs[0] << (uint32_t)(-bit_off)) & 0x3FFFu;
+    }
+    const uint32_t w = (uint32_t) bit_off >> 5;
+    const uint32_t r = (uint32_t) bit_off & 31u;
+    uint32_t v = qs[w] >> r;
+    if (r > 18u) {
+        v |= qs[w + 1] << (32u - r);
+    }
+    return v & 0x3FFFu;
+}
 typedef struct {
     ggml_half d;           // delta
     uint8_t qs[QK1_0 / 8]; // bits / quants

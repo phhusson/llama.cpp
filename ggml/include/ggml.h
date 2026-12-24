@@ -262,6 +262,8 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_D4_INT8 = 44,
         GGML_TYPE_E8_INT8 = 45,
+        GGML_TYPE_QTIP_2_5 = 46,
+        GGML_TYPE_QTIP_3_0 = 47,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

@@ -69,6 +69,8 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
         case GGML_TYPE_D4_INT8: return vec_dot_d4_int8_q8_1;
         case GGML_TYPE_E8_INT8: return vec_dot_e8_int8_q8_1;
+        case GGML_TYPE_QTIP_2_5: return vec_dot_qtip_2_5_q8_1;
+        case GGML_TYPE_QTIP_3_0: return vec_dot_qtip_3_0_q8_1;
         default:                return nullptr;
     }
 }
@@ -98,6 +100,8 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;
         case GGML_TYPE_D4_INT8: return VDR_D4_INT8_Q8_1_MMVQ;
         case GGML_TYPE_E8_INT8: return VDR_E8_INT8_Q8_1_MMVQ;
+        case GGML_TYPE_QTIP_2_5: return VDR_QTIP_2_5_Q8_1_MMVQ;
+        case GGML_TYPE_QTIP_3_0: return VDR_QTIP_3_0_Q8_1_MMVQ;
         default:                return 1;
     }
 }
@@ -1669,6 +1673,18 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_E8_INT8:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_E8_INT8>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_QTIP_2_5:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_QTIP_2_5>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_QTIP_3_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_QTIP_3_0>
                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);

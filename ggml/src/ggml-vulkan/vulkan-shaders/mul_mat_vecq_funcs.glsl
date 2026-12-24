@@ -828,6 +828,90 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+#if defined(DATA_A_QTIP_2_5)
+struct a_tile {
+    int32_t qs0;
+    int32_t qs1;
+    float d;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint p0 = ib32 * 16 + iqs * 4;
+    const int b0 = int(p0 * 5u) - 9;
+    uint32_t raw;
+    if (b0 < 0) {
+        raw = data_a[ib_k].qs[0] << uint(-b0);
+    } else {
+        const uint w = uint(b0) >> 5u;
+        const uint r = uint(b0) & 31u;
+        raw = data_a[ib_k].qs[w] >> r;
+        if (r > 3u) {
+            raw |= data_a[ib_k].qs[w + 1u] << (32u - r);
+        }
+    }
+    const uint32_t e0 =  raw         & 0x3FFFu;
+    const uint32_t e1 = (raw >>  5u) & 0x3FFFu;
+    const uint32_t e2 = (raw >> 10u) & 0x3FFFu;
+    const uint32_t e3 = (raw >> 15u) & 0x3FFFu;
+    a_tile t;
+    t.qs0 = int32_t(qtip_hash_i8x2(e0) | (qtip_hash_i8x2(e1) << 16u));
+    t.qs1 = int32_t(qtip_hash_i8x2(e2) | (qtip_hash_i8x2(e3) << 16u));
+    t.d   = data_a[ib_k].d;
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
+    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
+}
+#endif
+
+#if defined(DATA_A_QTIP_3_0)
+struct a_tile {
+    int32_t qs0;
+    int32_t qs1;
+    float d;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint p0 = ib32 * 16 + iqs * 4;
+    const int b0 = int(p0 * 6u) - 8;
+    uint32_t raw;
+    if (b0 < 0) {
+        raw = data_a[ib_k].qs[0] << uint(-b0);
+    } else {
+        const uint w = uint(b0) >> 5u;
+        const uint r = uint(b0) & 31u;
+        raw = data_a[ib_k].qs[w] >> r;
+        if (r > 0u) {
+            raw |= data_a[ib_k].qs[w + 1u] << (32u - r);
+        }
+    }
+    const uint32_t e0 =  raw         & 0x3FFFu;
+    const uint32_t e1 = (raw >>  6u) & 0x3FFFu;
+    const uint32_t e2 = (raw >> 12u) & 0x3FFFu;
+    const uint32_t e3 = (raw >> 18u) & 0x3FFFu;
+    a_tile t;
+    t.qs0 = int32_t(qtip_hash_i8x2(e0) | (qtip_hash_i8x2(e1) << 16u));
+    t.qs1 = int32_t(qtip_hash_i8x2(e2) | (qtip_hash_i8x2(e3) << 16u));
+    t.d   = data_a[ib_k].d;
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
+    return FLOAT_TYPE(float(q_sum) * t.d * float(cache_b_ds.x));
+}
+#endif
+
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
