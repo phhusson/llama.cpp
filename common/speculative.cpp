@@ -11,6 +11,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "ngram-sa.h"
 #include "sampling.h"
 
 #include <algorithm>
@@ -96,7 +97,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-sa",       COMMON_SPECULATIVE_TYPE_NGRAM_SA}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -4280,6 +4282,115 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+struct common_speculative_impl_ngram_sa : public common_speculative_impl {
+    common_params_speculative_ngram_sa params;
+    common_ngram_sa_config             sa_cfg;
+    std::unique_ptr<common_ngram_sa_store> store;
+
+    common_speculative_impl_ngram_sa(
+            const common_params_speculative & params_in,
+            uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SA, n_seq, params_in.ngram_sa.n_max)
+        , params(params_in.ngram_sa)
+    {
+        sa_cfg.corpus_path = params.corpus_path;
+        sa_cfg.cache_path  = params.cache_path;
+        sa_cfg.n_match     = params.n_match;
+        sa_cfg.n_max       = params.n_max;
+        sa_cfg.n_min       = params.n_min;
+        sa_cfg.min_hits    = params.min_hits;
+        sa_cfg.min_agree   = params.min_agree;
+        sa_cfg.max_tokens  = params.max_tokens;
+        sa_cfg.reload_sec  = params.reload_sec;
+        sa_cfg.extend      = params.extend;
+
+        const llama_vocab * vocab = nullptr;
+        if (params_in.draft.ctx_tgt != nullptr) {
+            const llama_model * model_tgt = llama_get_model(params_in.draft.ctx_tgt);
+            if (model_tgt != nullptr) {
+                vocab = llama_model_get_vocab(model_tgt);
+            }
+        }
+
+        SPC_INF("adding speculative implementation 'ngram-sa': corpus='%s', n_match=%d, n_min=%d, n_max=%d, reload=%ds, extend=%s\n",
+                sa_cfg.corpus_path.empty() ? "none" : sa_cfg.corpus_path.c_str(),
+                sa_cfg.n_match, sa_cfg.n_min, sa_cfg.n_max, sa_cfg.reload_sec,
+                sa_cfg.extend ? "on" : "off");
+
+        if (!sa_cfg.corpus_path.empty()) {
+            store = std::make_unique<common_ngram_sa_store>(vocab, sa_cfg);
+        } else {
+            SPC_WRN("%s", "ngram-sa enabled without --spec-ngram-corpus; drafter will be inactive\n");
+        }
+    }
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
+        // read-only shared index across all sequences
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!store) {
+            return;
+        }
+        auto idx = store->get_index();
+        if (!idx || idx->empty()) {
+            return;
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.prompt || !dp.result) {
+                continue;
+            }
+            idx->draft(
+                    dp.prompt->data(), dp.prompt->size(),
+                    &dp.id_last, 1,
+                    sa_cfg, *dp.result, dp.n_max);
+        }
+    }
+
+    // Optional post-draft chain extension for shorter greedy drafts (e.g. MTP n_max=1)
+    size_t extend_draft(common_speculative_draft_params & dp) {
+        if (!store || !params.extend || !dp.prompt || !dp.result || dp.result->empty()) {
+            return 0;
+        }
+        if (dp.result_q && !dp.result_q->empty()) {
+            return 0; // skip probabilistic drafts whose per-token distributions would be missing
+        }
+        const int32_t lim = (dp.n_max > 0) ? std::min(dp.n_max, sa_cfg.n_max) : sa_cfg.n_max;
+        const int32_t rem = lim - (int32_t) dp.result->size();
+        if (rem <= 0) {
+            return 0;
+        }
+        auto idx = store->get_index();
+        if (!idx || idx->empty()) {
+            return 0;
+        }
+
+        llama_tokens tail;
+        tail.reserve(1 + dp.result->size());
+        tail.push_back(dp.id_last);
+        tail.insert(tail.end(), dp.result->begin(), dp.result->end());
+
+        common_ngram_sa_config ext_cfg = sa_cfg;
+        ext_cfg.n_min = 1; // allow extending by even 1 high-confidence token
+        const size_t before = dp.result->size();
+        idx->draft(
+                dp.prompt->data(), dp.prompt->size(),
+                tail.data(), tail.size(),
+                ext_cfg, *dp.result, rem);
+        return dp.result->size() - before;
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // noop
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -4493,6 +4604,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SA:       return "ngram-sa";
         default:                                     return "unknown";
     }
 }
@@ -4596,6 +4708,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SA:
+                n_max = std::max(n_max, std::max(0, spec->ngram_sa.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -4888,7 +5003,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -4897,6 +5012,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SA);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -5009,6 +5125,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SA: {
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_sa>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -5028,6 +5148,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SA:
                 return false;
             default:
                 return true;
@@ -5124,13 +5245,16 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    std::vector<uint8_t> was_drafting(dparams.size(), 0);
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            auto & dp = dparams[i];
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             if (dp.drafting) {
+                was_drafting[i] = 1;
                 n_drafting++;
             }
         }
@@ -5194,6 +5318,30 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             break;
+        }
+    }
+
+    // optional chain-extension: if ngram-sa is configured with --spec-ngram-sa-extend and another
+    // speculator produced a shorter greedy draft (e.g. MTP n_max=1), append SA continuations
+    common_speculative_impl_ngram_sa * sa_ext = nullptr;
+    for (auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SA) {
+            auto * p = static_cast<common_speculative_impl_ngram_sa *>(impl.get());
+            if (p->params.extend) {
+                sa_ext = p;
+            }
+            break;
+        }
+    }
+    if (sa_ext != nullptr) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (was_drafting[seq_id] && spec->impl_last[seq_id] != nullptr && spec->impl_last[seq_id] != sa_ext) {
+                const size_t added = sa_ext->extend_draft(dp);
+                if (added > 0) {
+                    sa_ext->n_gen_tokens += added;
+                }
+            }
         }
     }
 

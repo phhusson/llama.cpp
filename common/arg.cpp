@@ -610,6 +610,15 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
+    if (!params.speculative.ngram_sa.corpus_path.empty()) {
+        if (spec_types_is_default(params)) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SA };
+        } else if (std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                             COMMON_SPECULATIVE_TYPE_NGRAM_SA) == params.speculative.types.end()) {
+            params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SA);
+        }
+    }
+
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||
@@ -4483,6 +4492,98 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size N must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_mod.n_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
+        {"--spec-ngram-corpus"}, "PATH",
+        "path to external text file, directory, or prebuilt .ngsa Suffix Array for ngram-sa speculative decoding",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ngram_sa.corpus_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_CORPUS"));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-cache"}, "FNAME",
+        "optional .ngsa binary cache file for ngram-sa (instant startup when vocab + corpus match)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.ngram_sa.cache_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_SA_CACHE"));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-n-match"}, "N",
+        string_format("minimum exact match length for unique ngram-sa hit (default: %d)", params.speculative.ngram_sa.n_match),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("ngram-sa n-match must be between 1 and 64 inclusive");
+            }
+            params.speculative.ngram_sa.n_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-n-max"}, "N",
+        string_format("maximum tokens to draft for ngram-sa (default: %d)", params.speculative.ngram_sa.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-sa n-max must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_sa.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-n-min"}, "N",
+        string_format("minimum tokens to draft for ngram-sa (default: %d)", params.speculative.ngram_sa.n_min),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-sa n-min must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_sa.n_min = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-min-hits"}, "N",
+        string_format("minimum occurrences for shorter (n-match - 2) ngram-sa hits (default: %d)", params.speculative.ngram_sa.min_hits),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-sa min-hits must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_sa.min_hits = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-min-agree"}, "PCT",
+        string_format("minimum consensus percentage (1..100) for multi-hit ngram-sa matches (default: %d)", params.speculative.ngram_sa.min_agree),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 100) {
+                throw std::invalid_argument("ngram-sa min-agree must be between 1 and 100 inclusive");
+            }
+            params.speculative.ngram_sa.min_agree = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-max-tokens"}, "N",
+        string_format("maximum corpus tokens to index for ngram-sa (default: %d)", params.speculative.ngram_sa.max_tokens),
+        [](common_params & params, int value) {
+            if (value < 1024 || value > 200000000) {
+                throw std::invalid_argument("ngram-sa max-tokens must be between 1024 and 200000000 inclusive");
+            }
+            params.speculative.ngram_sa.max_tokens = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-reload-sec"}, "N",
+        string_format("mtime hot-reload poll interval in seconds for ngram-sa, 0 disables (default: %d)", params.speculative.ngram_sa.reload_sec),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 86400) {
+                throw std::invalid_argument("ngram-sa reload-sec must be between 0 and 86400 inclusive");
+            }
+            params.speculative.ngram_sa.reload_sec = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-sa-extend"},
+        "chain-extend shorter greedy drafts from neural speculators (e.g. MTP) using ngram-sa continuations (default: disabled)",
+        [](common_params & params) {
+            params.speculative.ngram_sa.extend = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 

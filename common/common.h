@@ -193,6 +193,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_SA,       // external-corpus flat Suffix Array speculative decoding
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -399,6 +400,19 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_ngram_sa {
+    std::string corpus_path;         // file, directory, or prebuilt .ngsa file
+    std::string cache_path;          // optional .ngsa cache path for instant startup
+    int32_t     n_match    = 6;      // min exact match length for unique hit
+    int32_t     n_max      = 8;      // max tokens to draft
+    int32_t     n_min      = 2;      // min tokens to draft
+    int32_t     min_hits   = 2;      // min occurrences for shorter (n_match - 2) hits
+    int32_t     min_agree  = 75;     // min consensus % (0..100) on multi-hit matches
+    int32_t     max_tokens = 4000000;// max corpus tokens to index (~32 MB SA)
+    int32_t     reload_sec = 10;     // hot-reload mtime check period in seconds (0 = disabled)
+    bool        extend     = false;  // chain-extend shorter drafts from neural speculators (e.g. MTP)
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -414,6 +428,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_ngram_sa    ngram_sa;
 
     bool has_dft() const {
         return !draft.mparams.empty();
