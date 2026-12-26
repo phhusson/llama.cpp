@@ -285,6 +285,7 @@ struct npu_int8_engine {
     bool debug = false;
     bool profile = false;
     bool enable_q8 = true;
+    bool enable_kquant = true;
     bool zerocopy = false;
     bool a_pool_subbo_ok = true;
     uint32_t min_n = 1024;
@@ -555,6 +556,9 @@ struct npu_int8_engine {
         if (const char * q8 = std::getenv("GGML_VK_NPU_INT8_Q8")) {
             enable_q8 = (*q8 && std::strcmp(q8, "0") != 0);
         }
+        if (const char * kq = std::getenv("GGML_VK_NPU_INT8_KQUANT")) {
+            enable_kquant = (*kq && std::strcmp(kq, "0") != 0);
+        }
         if (const char * mn = std::getenv("GGML_VK_NPU_INT8_MIN_N")) {
             const int v = std::atoi(mn);
             if (v >= 256) min_n = (uint32_t) v;
@@ -677,9 +681,9 @@ struct npu_int8_engine {
             }
 
             ok = true;
-            GGML_LOG_INFO("VK_NPU_INT8: initialized 16-core XDNA1 %s worker from %s (min_n=%u, q8=%d, ratio=%d)\n",
+            GGML_LOG_INFO("VK_NPU_INT8: initialized 16-core XDNA1 %s worker from %s (min_n=%u, q8=%d, kquant=%d, ratio=%d)\n",
                           zerocopy ? "ZERO-COPY BOOKKEEP_SYNC|USWC (IOVA)" : "host_only timeline-sem",
-                          dir.c_str(), min_n, (int) enable_q8, override_ratio);
+                          dir.c_str(), min_n, (int) enable_q8, (int) enable_kquant, override_ratio);
             return true;
         } catch (const std::exception & e) {
             GGML_LOG_ERROR("VK_NPU_INT8: init failed: %s\n", e.what());
@@ -837,7 +841,11 @@ bool ggml_vk_npu_int8_plan(
     if (!ggml_vk_npu_int8_enabled()) return false;
     auto & eng = get_engine();
 
-    if (src0->type != GGML_TYPE_D4_INT8 && !(eng.enable_q8 && src0->type == GGML_TYPE_Q8_0)) {
+    const bool is_kquant = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                            src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS);
+    if (src0->type != GGML_TYPE_D4_INT8 &&
+        !(eng.enable_q8 && src0->type == GGML_TYPE_Q8_0) &&
+        !(eng.enable_kquant && is_kquant)) {
         return false;
     }
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
@@ -849,7 +857,7 @@ bool ggml_vk_npu_int8_plan(
     const uint64_t N = (uint64_t) src1->ne[1];
 
     if (N < eng.min_n || K < eng.min_k || K > 8192 || M < eng.min_m) return false;
-    if (src0->type == GGML_TYPE_D4_INT8 && (K % 256) != 0) return false;
+    if ((src0->type == GGML_TYPE_D4_INT8 || is_kquant) && (K % 256) != 0) return false;
     if (src0->type == GGML_TYPE_Q8_0 && (K % 128) != 0) return false;
 
     const uint32_t tm_core = choose_tm_core((uint32_t) K);
@@ -871,6 +879,14 @@ bool ggml_vk_npu_int8_plan(
                     ratio_pct = 28; // attn_out / ssm_out
                 } else {
                     ratio_pct = 28;
+                }
+            } else if (is_kquant) {
+                if (K == 2048) {
+                    ratio_pct = 48; // attn_qkv_gate Q4_K/Q5_K/Q6_K/IQ4_XS (GPU ~5.3 TFLOPS vs NPU 5.1 TOPS)
+                } else if (K == 4096) {
+                    ratio_pct = 36; // ssm_out Q4_K/Q5_K/Q6_K/IQ4_XS (GPU ~5.8 TFLOPS vs NPU 3.5 TOPS)
+                } else {
+                    ratio_pct = 40;
                 }
             } else {
                 if (K == 2048 && M == 8192) {

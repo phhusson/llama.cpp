@@ -1018,10 +1018,14 @@ void process_shaders() {
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
 
-    string_to_spv("npu_int8_pack_a_d4",    "npu_int8_pack_a.comp",   {{"DATA_A_D4_INT8", "1"}});
-    string_to_spv("npu_int8_pack_a_q8",    "npu_int8_pack_a.comp",   {{"DATA_A_Q8_0", "1"}});
-    string_to_spv("npu_int8_pack_b_f32",   "npu_int8_pack_b.comp",   {});
-    string_to_spv("npu_int8_unpack_c_f32", "npu_int8_unpack_c.comp", {});
+    string_to_spv("npu_int8_pack_a_d4",     "npu_int8_pack_a.comp",   {{"DATA_A_D4_INT8", "1"}});
+    string_to_spv("npu_int8_pack_a_q8",     "npu_int8_pack_a.comp",   {{"DATA_A_Q8_0",    "1"}});
+    string_to_spv("npu_int8_pack_a_q4_k",   "npu_int8_pack_a.comp",   {{"DATA_A_Q4_K",    "1"}});
+    string_to_spv("npu_int8_pack_a_q5_k",   "npu_int8_pack_a.comp",   {{"DATA_A_Q5_K",    "1"}});
+    string_to_spv("npu_int8_pack_a_q6_k",   "npu_int8_pack_a.comp",   {{"DATA_A_Q6_K",    "1"}});
+    string_to_spv("npu_int8_pack_a_iq4_xs", "npu_int8_pack_a.comp",   {{"DATA_A_IQ4_XS",  "1"}});
+    string_to_spv("npu_int8_pack_b_f32",    "npu_int8_pack_b.comp",   {});
+    string_to_spv("npu_int8_unpack_c_f32",  "npu_int8_unpack_c.comp", {});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 

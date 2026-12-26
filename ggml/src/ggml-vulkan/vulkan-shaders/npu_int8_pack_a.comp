@@ -6,10 +6,18 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
+#if defined(DATA_A_IQ4_XS)
+#define FLOAT_TYPE float
+#endif
+
 #include "types.glsl"
 
 #if defined(DATA_A_D4_INT8)
 #include "d4e8_codebooks.glsl"
+#endif
+
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K) || defined(DATA_A_IQ4_XS)
+#define DATA_A_KQUANT 1
 #endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -25,6 +33,14 @@ layout (push_constant) uniform parameter {
 layout (binding = 0) readonly buffer A_SRC { block_d4_int8 data_a[]; };
 #elif defined(DATA_A_Q8_0)
 layout (binding = 0) readonly buffer A_SRC { block_q8_0 data_a[]; };
+#elif defined(DATA_A_Q4_K)
+layout (binding = 0) readonly buffer A_SRC { block_q4_K data_a[]; };
+#elif defined(DATA_A_Q5_K)
+layout (binding = 0) readonly buffer A_SRC { block_q5_K data_a[]; };
+#elif defined(DATA_A_Q6_K)
+layout (binding = 0) readonly buffer A_SRC { block_q6_K data_a[]; };
+#elif defined(DATA_A_IQ4_XS)
+layout (binding = 0) readonly buffer A_SRC { block_iq4_xs data_a[]; };
 #endif
 
 layout (binding = 1) writeonly buffer A_DST { uvec2 data_dst[]; };
@@ -32,12 +48,96 @@ layout (binding = 2) writeonly buffer SCALE_A { float scale_a[]; };
 
 shared float sh_max[128];
 
+#if defined(DATA_A_KQUANT)
+void dequant_k8(uint row_blk_base, uint k8_global, out vec4 f0, out vec4 f1) {
+    const uint b  = k8_global >> 5u; // / 32 (256 weights per super-block)
+    const uint ib = row_blk_base + b;
+    const uint e0 = (k8_global & 31u) * 8u;
+
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+    const uint il  = e0 >> 6u;
+    const uint sub = (e0 >> 5u) & 1u;
+    const uint l0  = e0 & 31u;
+    const uint is  = 2u * il + sub;
+
+    uint sc;
+    uint mb;
+    if (is < 4u) {
+        sc = uint(data_a[ib].scales[is]) & 0x3Fu;
+        mb = uint(data_a[ib].scales[is + 4u]) & 0x3Fu;
+    } else {
+        sc = (uint(data_a[ib].scales[is + 4u]) & 0xFu) | ((uint(data_a[ib].scales[is - 4u]) & 0xC0u) >> 2u);
+        mb = (uint(data_a[ib].scales[is + 4u]) >> 4u)  | ((uint(data_a[ib].scales[is])      & 0xC0u) >> 2u);
+    }
+
+    const float d_eff  = float(data_a[ib].dm.x) * float(sc);
+    const float m_eff  = float(data_a[ib].dm.y) * float(mb);
+    const uint qs_base = 32u * il + l0;
+    const uint shift   = sub * 4u;
+#if defined(DATA_A_Q5_K)
+    const uint hm      = 1u << is;
+#endif
+
+    float vals[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint qlo = (uint(data_a[ib].qs[qs_base + j]) >> shift) & 0xFu;
+#if defined(DATA_A_Q5_K)
+        const uint qhi = ((uint(data_a[ib].qh[l0 + j]) & hm) != 0u) ? 16u : 0u;
+        vals[j] = d_eff * float(qlo + qhi) - m_eff;
+#else
+        vals[j] = d_eff * float(qlo) - m_eff;
+#endif
+    }
+    f0 = vec4(vals[0], vals[1], vals[2], vals[3]);
+    f1 = vec4(vals[4], vals[5], vals[6], vals[7]);
+#elif defined(DATA_A_Q6_K)
+    const uint ip      = e0 >> 7u;
+    const uint quad    = (e0 >> 5u) & 3u;
+    const uint il0     = e0 & 31u;
+    const uint sc_idx  = 8u * ip + 2u * quad + (il0 >> 4u);
+    const float d_eff  = float(data_a[ib].d) * float(int(data_a[ib].scales[sc_idx]));
+    const uint ql_base = 64u * ip + 32u * (quad & 1u) + il0;
+    const uint ql_sh   = (quad >= 2u) ? 4u : 0u;
+    const uint qh_base = 32u * ip + il0;
+    const uint qh_sh   = 2u * quad;
+
+    float vals[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint qlo = (uint(data_a[ib].ql[ql_base + j]) >> ql_sh) & 0xFu;
+        const uint qhi = ((uint(data_a[ib].qh[qh_base + j]) >> qh_sh) & 3u) << 4u;
+        vals[j] = d_eff * float(int(qlo | qhi) - 32);
+    }
+    f0 = vec4(vals[0], vals[1], vals[2], vals[3]);
+    f1 = vec4(vals[4], vals[5], vals[6], vals[7]);
+#elif defined(DATA_A_IQ4_XS)
+    const uint ib32   = e0 >> 5u;
+    const uint half16 = (e0 >> 4u) & 1u;
+    const uint l0     = e0 & 15u;
+    const uint sc = ((uint(data_a[ib].scales_l[ib32 >> 1u]) >> (4u * (ib32 & 1u))) & 0xFu)
+                  | (((uint(data_a[ib].scales_h) >> (2u * ib32)) & 3u) << 4u);
+    const float dl    = float(data_a[ib].d) * float(int(sc) - 32);
+    const uint q_base = 16u * ib32 + l0;
+    const uint shift  = half16 * 4u;
+
+    float vals[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = (uint(data_a[ib].qs[q_base + j]) >> shift) & 0xFu;
+        vals[j] = dl * kvalues_iq4nl[idx];
+    }
+    f0 = vec4(vals[0], vals[1], vals[2], vals[3]);
+    f1 = vec4(vals[4], vals[5], vals[6], vals[7]);
+#endif
+}
+#endif
+
 void main() {
     const uint m   = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
     if (m >= p.M) {
         return;
     }
+
+    const uint n_k8 = p.K >> 3u; // K / 8
 
 #if defined(DATA_A_D4_INT8)
     for (uint i = tid; i < 256u; i += 128u) {
@@ -56,6 +156,23 @@ void main() {
     for (uint b = tid; b < nb; b += 128u) {
         local_max = max(local_max, abs(float(data_a[row_blk_base + b].d)));
     }
+#elif defined(DATA_A_KQUANT)
+#if defined(DATA_A_IQ4_XS)
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+    const uint nb = p.K >> 8u; // K / 256
+    const uint row_blk_base = m * nb;
+    float local_max = 0.0f;
+    for (uint k8_global = tid; k8_global < n_k8; k8_global += 128u) {
+        vec4 f0;
+        vec4 f1;
+        dequant_k8(row_blk_base, k8_global, f0, f1);
+        const vec4 a0 = abs(f0);
+        const vec4 a1 = abs(f1);
+        const float mx = max(max(max(a0.x, a0.y), max(a0.z, a0.w)),
+                             max(max(a1.x, a1.y), max(a1.z, a1.w)));
+        local_max = max(local_max, mx);
+    }
 #endif
 
     sh_max[tid] = local_max;
@@ -69,22 +186,35 @@ void main() {
     }
 
     const float max_d = sh_max[0];
+#if defined(DATA_A_KQUANT)
+    if (tid == 0u) {
+        scale_a[m] = max_d / 127.0f;
+    }
+    const float inv_scale = (max_d > 0.0f) ? (127.0f / max_d) : 0.0f;
+#else
     if (tid == 0u) {
         scale_a[m] = max_d;
     }
     const float inv_max_d = (max_d > 0.0f) ? (1.0f / max_d) : 0.0f;
+#endif
 
     const uint tm   = m / p.tm_core;
     const uint m_in = m - tm * p.tm_core;
     const uint r    = m_in >> 2u;
     const uint ii   = m_in & 3u;
     const uint tile_u64_stride = p.tm_core * 16u;
-    const uint n_k8 = p.K >> 3u; // K / 8
 
     for (uint k8_global = tid; k8_global < n_k8; k8_global += 128u) {
         const uint tk = k8_global >> 4u;
         const uint k  = k8_global & 15u;
 
+#if defined(DATA_A_KQUANT)
+        vec4 f0;
+        vec4 f1;
+        dequant_k8(row_blk_base, k8_global, f0, f1);
+        const ivec4 q0 = clamp(ivec4(round(f0 * inv_scale)), ivec4(-127), ivec4(127));
+        const ivec4 q1 = clamp(ivec4(round(f1 * inv_scale)), ivec4(-127), ivec4(127));
+#else
         float blk_d;
         ivec4 w0;
         ivec4 w1;
@@ -124,6 +254,7 @@ void main() {
         const float ratio = blk_d * inv_max_d;
         const ivec4 q0 = clamp(ivec4(round(vec4(w0) * ratio)), ivec4(-127), ivec4(127));
         const ivec4 q1 = clamp(ivec4(round(vec4(w1) * ratio)), ivec4(-127), ivec4(127));
+#endif
 
         const uint dst_idx = (tm * p.n_tk + tk) * tile_u64_stride + (r * 16u + k) * 4u + ii;
         data_dst[dst_idx] = uvec2(pack32(i8vec4(q0)), pack32(i8vec4(q1)));

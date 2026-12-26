@@ -1194,6 +1194,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_npu_int8_pack_a_d4;
     vk_pipeline pipeline_npu_int8_pack_a_q8;
+    vk_pipeline pipeline_npu_int8_pack_a_q4_k;
+    vk_pipeline pipeline_npu_int8_pack_a_q5_k;
+    vk_pipeline pipeline_npu_int8_pack_a_q6_k;
+    vk_pipeline pipeline_npu_int8_pack_a_iq4_xs;
     vk_pipeline pipeline_npu_int8_pack_b_f32;
     vk_pipeline pipeline_npu_int8_unpack_c_f32;
 

@@ -5174,10 +5174,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_f32,      "ssm_conv_direct_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 128, 1}, {64,  4, 0, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_silu_f32, "ssm_conv_direct_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 128, 1}, {64,  4, 0, 1, 1}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_d4,    "npu_int8_pack_a_d4",    npu_int8_pack_a_d4_len,    npu_int8_pack_a_d4_data,    "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_q8,    "npu_int8_pack_a_q8",    npu_int8_pack_a_q8_len,    npu_int8_pack_a_q8_data,    "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_b_f32,   "npu_int8_pack_b_f32",   npu_int8_pack_b_f32_len,   npu_int8_pack_b_f32_data,   "main", 3, sizeof(vk_op_npu_int8_pack_b_push_constants),   {1, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_unpack_c_f32, "npu_int8_unpack_c_f32", npu_int8_unpack_c_f32_len, npu_int8_unpack_c_f32_data, "main", 4, sizeof(vk_op_npu_int8_unpack_c_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_d4,     "npu_int8_pack_a_d4",     npu_int8_pack_a_d4_len,     npu_int8_pack_a_d4_data,     "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_q8,     "npu_int8_pack_a_q8",     npu_int8_pack_a_q8_len,     npu_int8_pack_a_q8_data,     "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_q4_k,   "npu_int8_pack_a_q4_k",   npu_int8_pack_a_q4_k_len,   npu_int8_pack_a_q4_k_data,   "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_q5_k,   "npu_int8_pack_a_q5_k",   npu_int8_pack_a_q5_k_len,   npu_int8_pack_a_q5_k_data,   "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_q6_k,   "npu_int8_pack_a_q6_k",   npu_int8_pack_a_q6_k_len,   npu_int8_pack_a_q6_k_data,   "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_a_iq4_xs, "npu_int8_pack_a_iq4_xs", npu_int8_pack_a_iq4_xs_len, npu_int8_pack_a_iq4_xs_data, "main", 3, sizeof(vk_op_npu_int8_pack_a_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_pack_b_f32,    "npu_int8_pack_b_f32",    npu_int8_pack_b_f32_len,    npu_int8_pack_b_f32_data,    "main", 3, sizeof(vk_op_npu_int8_pack_b_push_constants),   {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_npu_int8_unpack_c_f32,  "npu_int8_unpack_c_f32",  npu_int8_unpack_c_f32_len,  npu_int8_unpack_c_f32_data,  "main", 4, sizeof(vk_op_npu_int8_unpack_c_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -10710,6 +10714,18 @@ static void ggml_vk_npu_int8_drain_pending(
 #endif
 }
 
+static vk_pipeline ggml_vk_npu_int8_pack_a_pipeline(const vk_device & device, ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_D4_INT8: return device->pipeline_npu_int8_pack_a_d4;
+        case GGML_TYPE_Q8_0:    return device->pipeline_npu_int8_pack_a_q8;
+        case GGML_TYPE_Q4_K:    return device->pipeline_npu_int8_pack_a_q4_k;
+        case GGML_TYPE_Q5_K:    return device->pipeline_npu_int8_pack_a_q5_k;
+        case GGML_TYPE_Q6_K:    return device->pipeline_npu_int8_pack_a_q6_k;
+        case GGML_TYPE_IQ4_XS:  return device->pipeline_npu_int8_pack_a_iq4_xs;
+        default:                return nullptr;
+    }
+}
+
 static bool ggml_vk_try_mul_mat_npu_int8_async(
     ggml_backend_vk_context * ctx,
     vk_context & subctx,
@@ -10872,9 +10888,10 @@ async_ok:
         }
     }
 
-    vk_pipeline pack_a_pl = (src0->type == GGML_TYPE_D4_INT8)
-        ? ctx->device->pipeline_npu_int8_pack_a_d4
-        : ctx->device->pipeline_npu_int8_pack_a_q8;
+    vk_pipeline pack_a_pl = ggml_vk_npu_int8_pack_a_pipeline(ctx->device, src0->type);
+    if (!pack_a_pl) {
+        return false;
+    }
     if (!a_is_cached) {
         ggml_pipeline_request_descriptor_sets(ctx, pack_a_pl, 1);
     }
@@ -11050,9 +11067,10 @@ static bool ggml_vk_try_mul_mat_npu_int8(
     const size_t dst_npu_off  = dst_sb.offset + (size_t) N_gpu * M_npu * sizeof(float);
 
     // Phase 1: Pack A_i8 (only on cache miss!) & B_i8
-    vk_pipeline pack_a_pl = (src0->type == GGML_TYPE_D4_INT8)
-        ? ctx->device->pipeline_npu_int8_pack_a_d4
-        : ctx->device->pipeline_npu_int8_pack_a_q8;
+    vk_pipeline pack_a_pl = ggml_vk_npu_int8_pack_a_pipeline(ctx->device, src0->type);
+    if (!pack_a_pl) {
+        return false;
+    }
     if (!a_is_cached) {
         ggml_pipeline_request_descriptor_sets(ctx, pack_a_pl, 1);
     }
