@@ -61,6 +61,10 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint stride_a_k;
+    uint stride_scale;
+    uint stride_scale_expert;
+    uint a_index_size;
     uint scale_nb1;
     uint scale_nb2;
     uint has_scale;
