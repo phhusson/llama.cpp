@@ -235,6 +235,20 @@ typedef struct {
 } block_qtip_2_0;
 static_assert(sizeof(block_qtip_2_0) == 68, "wrong qtip_2_0 block size/padding");
 
+#define QK_QTIP_3_5 256
+typedef struct {
+    float    d;          // per-256-weight scale
+    uint32_t qs[28];     // 128 pairs x 7 bits = 896 bits (L_win=15, L_state=8, V=2, k=7)
+} block_qtip_3_5;
+static_assert(sizeof(block_qtip_3_5) == 116, "wrong qtip_3_5 block size/padding");
+
+#define QK_QTIP_4_0 256
+typedef struct {
+    float    d;          // per-256-weight scale
+    uint32_t qs[32];     // 128 pairs x 8 bits = 1024 bits (L_win=16, L_state=8, V=2, k=8)
+} block_qtip_4_0;
+static_assert(sizeof(block_qtip_4_0) == 132, "wrong qtip_4_0 block size/padding");
+
 // 1-mul SWAR 4-nibble Irwin-Hall hash -> packed 16-bit (w0 in low byte, w1 in high byte), both in [-120, +120]
 static inline uint32_t ggml_qtip_hash_i8x2(uint32_t edge) {
     uint32_t h = edge * 0x9E3779B9u;
@@ -263,6 +277,32 @@ static inline uint32_t ggml_qtip_extract_14(const uint32_t * qs, int bit_off) {
         v |= qs[w + 1] << (32u - r);
     }
     return v & 0x3FFFu;
+}
+
+static inline uint32_t ggml_qtip_extract_15(const uint32_t * qs, int bit_off) {
+    if (bit_off < 0) {
+        return (qs[0] << (uint32_t)(-bit_off)) & 0x7FFFu;
+    }
+    const uint32_t w = (uint32_t) bit_off >> 5;
+    const uint32_t r = (uint32_t) bit_off & 31u;
+    uint32_t v = qs[w] >> r;
+    if (r > 17u) {
+        v |= qs[w + 1] << (32u - r);
+    }
+    return v & 0x7FFFu;
+}
+
+static inline uint32_t ggml_qtip_extract_16(const uint32_t * qs, int bit_off) {
+    if (bit_off < 0) {
+        return (qs[0] << (uint32_t)(-bit_off)) & 0xFFFFu;
+    }
+    const uint32_t w = (uint32_t) bit_off >> 5;
+    const uint32_t r = (uint32_t) bit_off & 31u;
+    uint32_t v = qs[w] >> r;
+    if (r > 16u) {
+        v |= qs[w + 1] << (32u - r);
+    }
+    return v & 0xFFFFu;
 }
 typedef struct {
     ggml_half d;           // delta

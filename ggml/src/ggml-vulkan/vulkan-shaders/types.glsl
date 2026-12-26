@@ -1264,7 +1264,39 @@ struct block_qtip_2_0 {
 #define A_TYPE_PACKED32 uint32_t
 #endif
 
-#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25) || defined(DATA_A_QTIP_2_0)
+#define QUANT_K_QTIP_3_5 256
+#define QUANT_R_QTIP_3_5 1
+
+struct block_qtip_3_5 {
+    float    d;
+    uint32_t qs[28];
+};
+
+#if defined(DATA_A_QTIP_3_5)
+#define QUANT_K QUANT_K_QTIP_3_5
+#define QUANT_R QUANT_R_QTIP_3_5
+#define QUANT_AUXF 1
+#define A_TYPE block_qtip_3_5
+#define A_TYPE_PACKED32 uint32_t
+#endif
+
+#define QUANT_K_QTIP_4_0 256
+#define QUANT_R_QTIP_4_0 1
+
+struct block_qtip_4_0 {
+    float    d;
+    uint32_t qs[32];
+};
+
+#if defined(DATA_A_QTIP_4_0)
+#define QUANT_K QUANT_K_QTIP_4_0
+#define QUANT_R QUANT_R_QTIP_4_0
+#define QUANT_AUXF 1
+#define A_TYPE block_qtip_4_0
+#define A_TYPE_PACKED32 uint32_t
+#endif
+
+#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25) || defined(DATA_A_QTIP_2_0) || defined(DATA_A_QTIP_3_5) || defined(DATA_A_QTIP_4_0)
 #if defined(QTIP_USE_LUT)
 #if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_2_0)
 // 32 KiB 14-bit QTIP hash LUT in IQ_GRID_BINDING at byte offset 32768 (16384 x uint16_t)

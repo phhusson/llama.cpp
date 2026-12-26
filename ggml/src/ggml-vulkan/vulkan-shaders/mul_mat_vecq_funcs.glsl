@@ -828,7 +828,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
-#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25) || defined(DATA_A_QTIP_2_0)
+#if defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25) || defined(DATA_A_QTIP_2_0) || defined(DATA_A_QTIP_3_5) || defined(DATA_A_QTIP_4_0)
 #if defined(DATA_A_QTIP_2_5)
 #define QTIP_N_U32        21u
 #define QTIP_P_MULT       4u
@@ -864,6 +864,20 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #define QTIP_B_LEAD       10u
 #define QTIP_R_NEVER_ZERO 1
 #define QTIP_FOUR_EDGES   1
+#elif defined(DATA_A_QTIP_3_5)
+#define QTIP_N_U32        29u
+#define QTIP_P_MULT       4u
+#define QTIP_B_STEP       7u
+#define QTIP_B_LEAD       8u
+#define QTIP_R_NEVER_ZERO 0
+#define QTIP_FOUR_EDGES   1
+#elif defined(DATA_A_QTIP_4_0)
+#define QTIP_N_U32        33u
+#define QTIP_P_MULT       4u
+#define QTIP_B_STEP       8u
+#define QTIP_B_LEAD       8u
+#define QTIP_R_NEVER_ZERO 1
+#define QTIP_FOUR_EDGES   1
 #endif
 
 struct a_tile {
@@ -874,7 +888,6 @@ struct a_tile {
 
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib_k = ib_a >> 3u;
-    uint32_t raw;
     float d;
 
     // p.ncols is always a multiple of QUANT_K (256) and a_offset a multiple of 8,
@@ -900,13 +913,30 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     {
         d = uintBitsToFloat(data_a_packed32[base]);
     }
-#if QTIP_R_NEVER_ZERO
-    raw = (lo >> r) | (hi << (32u - r));
-#else
-    raw = (r == 0u) ? lo : ((lo >> r) | (hi << (32u - r)));
-#endif
 
     a_tile t;
+#if defined(DATA_A_QTIP_4_0)
+    const uint32_t e0 = ((lo >> 24u) | (hi << 8u)) & 0xFFFFu;
+    const uint32_t e1 = hi & 0xFFFFu;
+    const uint32_t e2 = (hi >> 8u) & 0xFFFFu;
+    const uint32_t e3 = hi >> 16u;
+    t.qs0 = qtip_hash_pair_s_i8x4(e0, e1);
+    t.qs1 = qtip_hash_pair_s_i8x4(e2, e3);
+#elif defined(DATA_A_QTIP_3_5)
+    const uint32_t raw_lo = (r == 0u) ? lo : ((lo >> r) | (hi << (32u - r)));
+    const uint32_t raw_hi = (r == 0u) ? hi : (hi >> r);
+    const uint32_t e0 = raw_lo & 0x7FFFu;
+    const uint32_t e1 = bitfieldExtract(raw_lo, 7, 15);
+    const uint32_t e2 = bitfieldExtract(raw_lo, 14, 15);
+    const uint32_t e3 = ((raw_lo >> 21u) | (raw_hi << 11u)) & 0x7FFFu;
+    t.qs0 = qtip_hash_pair_s_i8x4(e0, e1);
+    t.qs1 = qtip_hash_pair_s_i8x4(e2, e3);
+#else
+#if QTIP_R_NEVER_ZERO
+    const uint32_t raw = (lo >> r) | (hi << (32u - r));
+#else
+    const uint32_t raw = (r == 0u) ? lo : ((lo >> r) | (hi << (32u - r)));
+#endif
 #if QTIP_FOUR_EDGES
     const uint32_t e0 = raw & 0x3FFFu;
     const uint32_t e1 = bitfieldExtract(raw, int(QTIP_B_STEP), 14);
@@ -923,6 +953,7 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint32_t e1 = bitfieldExtract(raw, int(QTIP_B_STEP), 14);
     t.qs0 = qtip_hash_s_i8x4(e0);
     t.qs1 = qtip_hash_s_i8x4(e1);
+#endif
 #endif
     t.d = d;
     return t;
