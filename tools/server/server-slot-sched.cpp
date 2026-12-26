@@ -316,6 +316,55 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     return res;
 }
 
+bool server_prompt_cache_disk::can_save(const server_prompt & prompt, size_t size_main, size_t size_drft) {
+    const auto & tokens = prompt.tokens;
+
+    if (tokens.empty() || size_main == 0) {
+        return false;
+    }
+    if (!are_lora_equal(prompt.lora, lora)) {
+        stats.n_skips_lora++;
+        return false;
+    }
+    if (tokens.size() < (size_t) min_tokens) {
+        stats.n_skips_min_tokens++;
+        return false;
+    }
+
+    const auto checkpoints = select_checkpoints(prompt);
+    size_t size_checkpoints = 0;
+    for (const auto & ckpt : checkpoints) {
+        size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
+    }
+    const size_t size_min_file = sizeof(server_cache_disk_header) + tokens.size() * sizeof(llama_token) + size_main + size_drft + size_checkpoints;
+    if (limit_size > 0 && size_min_file > limit_size) {
+        stats.n_skips_quota++;
+        SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
+                size_min_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return false;
+    }
+
+    const std::string name = make_name(compat, tokens.get_hash());
+    {
+        std::error_code ec;
+        if (fs::last_write_time(dir, ec) != dir_mtime && !ec) {
+            common_file_lock lock(lock_path);
+            if (lock.acquire()) {
+                refresh();
+            }
+        }
+    }
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->name == name) {
+            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
+            touch(it);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const auto & tokens = state.prompt.tokens;
 
@@ -662,6 +711,10 @@ size_t server_prompt_cache::n_tokens() const {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    if (ram_disabled) {
+        return nullptr;
+    }
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -846,6 +899,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
+                if (ram_disabled) {
+                    states.erase(it_best);
+                }
 
                 return false;
             }
@@ -859,6 +915,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
                     SRV_WRN("failed to restore state with size %zu\n", size);
+                    if (ram_disabled) {
+                        states.erase(it_best);
+                    }
 
                     return false;
                 }

@@ -934,6 +934,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
 
+    // Flush slots (including interrupted ones) to --cache-disk while backends are still live,
+    // before ctx_http.join() which can wait on keep-alive clients or get SIGKILLed by systemd.
+    ctx_server.flush_prompt_cache(/* include_active */ true);
+
     clean_up();
     ctx_http.join();
     if (monitor_thread.joinable()) {

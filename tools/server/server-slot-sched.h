@@ -121,6 +121,9 @@ struct server_prompt_cache_disk {
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
 
+    // fast pre-check before reading KV state from device memory; updates skip stats and touches existing entries
+    bool can_save(const server_prompt & prompt, size_t size_main, size_t size_drft);
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
 
@@ -168,6 +171,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+        this->ram_disabled = (limit_size_mib == 0);
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
@@ -177,11 +181,18 @@ struct server_prompt_cache {
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;
 
-    // in bytes, 0 = no limit
+    // true when --cache-ram 0 is paired with --cache-disk (disk-only mode, 0 B kept in RAM)
+    bool ram_disabled = false;
+
+    // in bytes, 0 = no limit (when !ram_disabled)
     size_t limit_size = 0;
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    bool should_save_direct_to_disk(size_t state_size_new) const {
+        return disk != nullptr && (ram_disabled || (limit_size > 0 && state_size_new > limit_size));
+    }
 
     size_t size() const;
 

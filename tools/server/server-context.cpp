@@ -367,6 +367,42 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        size_t checkpoints_size = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            checkpoints_size += ckpt->size();
+        }
+        const size_t state_size_new = cur_size + checkpoints_size;
+
+        // With --cache-ram 0 --cache-disk, or when a prompt exceeds --cache-ram,
+        // stream directly to disk via a temporary buffer freed immediately after save.
+        if (prompt_cache.should_save_direct_to_disk(state_size_new)) {
+            if (!prompt_cache.disk->can_save(prompt, cur_size_tgt, cur_size_dft)) {
+                return false;
+            }
+
+            server_prompt_cache_state tmp;
+            try {
+                tmp.data.main.resize(cur_size_tgt);
+                tmp.data.drft.resize(cur_size_dft);
+            } catch (const std::bad_alloc & e) {
+                SLT_ERR(*this, "failed to allocate %.3f MiB staging buffer for disk prompt cache: %s\n",
+                        cur_size / (1024.0 * 1024.0), e.what());
+                return false;
+            }
+
+            const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, tmp.data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, tmp.data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+            if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
+                SLT_ERR(*this, "%s", "failed to save complete prompt state to disk\n");
+                return false;
+            }
+
+            tmp.prompt = prompt.clone();
+            const bool ok = prompt_cache.disk->save(tmp);
+            SLT_TRC(*this, "direct disk prompt cache save took %.2f ms (ok=%d)\n", (ggml_time_us() - t_start) / 1000.0, (int) ok);
+            return ok;
+        }
+
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
@@ -1172,14 +1208,14 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    // keeps the prompts for the next start, the idle slots included
-    void flush_prompt_cache() {
+    // keeps the prompts for the next start, the idle slots (and on shutdown, any interrupted slots) included
+    void flush_prompt_cache(bool include_active = false) {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
+            if (!slot.is_processing() || (include_active && slot.prompt.tokens.size() > 0)) {
                 slot.prompt_save(*prompt_cache);
             }
         }
@@ -1662,13 +1698,15 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
+        if (params_base.cache_ram_mib != 0 || !params_base.cache_disk_path.empty()) {
+            if (params_base.cache_ram_mib == 0) {
+                SRV_TRC("%s", "RAM prompt cache is disabled, using direct-to-disk prompt cache\n");
+            } else if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
                 SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
             }
-            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            SRV_TRC("%s", "use `--cache-ram 0` to disable the RAM prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
 
@@ -1685,11 +1723,7 @@ private:
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
         } else {
-            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
-
-            if (!params_base.cache_disk_path.empty()) {
-                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
-            }
+            SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk PATH` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
@@ -1740,8 +1774,8 @@ private:
         metrics.init();
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            if (!prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram or --cache-disk, disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
@@ -5268,6 +5302,10 @@ void server_context::start_loop() {
 void server_context::terminate() {
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
+}
+
+void server_context::flush_prompt_cache(bool include_active) {
+    impl->flush_prompt_cache(include_active);
 }
 
 llama_context * server_context::get_llama_context() const {
