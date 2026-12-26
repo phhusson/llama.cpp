@@ -145,6 +145,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
 
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        store_zero_output(d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
     const bool is_aligned_nonquant =
         p.batch_stride_b % 4 == 0 && p.ncols % 4 == 0 &&
         a_offset % 4 == 0 && b_offset % 4 == 0 &&
@@ -257,6 +263,9 @@ void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
 #ifdef NEEDS_INIT_IQ_SHMEM
+#ifdef MUL_MAT_ID
+    if (data_ids[p.ids_row_offset + gl_WorkGroupID.y] != -1)
+#endif
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 

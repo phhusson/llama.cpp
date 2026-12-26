@@ -335,12 +335,10 @@ void main() {
         const int my_expert = data_ids[my_e0 + my_e1 * nbi1];
 
         if (my_expert == -1) {
-            if (gl_LocalInvocationID.x == 0u) {
-                const uint d_off = my_e0 * p.stride_d + my_e1 * p.batch_stride_d;
-                const uint nr = min(NUM_ROWS * ROW_TILES, p.stride_d - tile_first_row);
-                for (uint n = 0u; n < nr; ++n) {
-                    data_d[d_off + tile_first_row + n] = D_TYPE(0);
-                }
+            const uint d_off = my_e0 * p.stride_d + my_e1 * p.batch_stride_d;
+            const uint nr = min(NUM_ROWS * ROW_TILES, p.stride_d - tile_first_row);
+            for (uint n = gl_LocalInvocationID.x; n < nr; n += BLOCK_SIZE) {
+                data_d[d_off + tile_first_row + n] = D_TYPE(0);
             }
         } else {
             const uint my_slot = my_e1 * p.nei0 + my_e0;
@@ -481,6 +479,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
 
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        store_zero_output(d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
 
@@ -529,11 +533,17 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
+#ifdef MUL_MAT_ID
+    if (data_ids[p.ids_row_offset + gl_WorkGroupID.y] != -1) {
+#endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 #if defined(DATA_A_D4_INT8) || defined(DATA_A_E8_INT8)
     init_d4e8_shmem(gl_WorkGroupSize);
+#endif
+#ifdef MUL_MAT_ID
+    }
 #endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows

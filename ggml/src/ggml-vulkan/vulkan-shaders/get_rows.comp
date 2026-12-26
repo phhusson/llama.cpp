@@ -21,9 +21,15 @@ void main() {
             const uint i12 = gid_z % p.ne12;
 
             const uint i01 = data_b[get_boffset() + i10*p.nb10 + i11*p.nb11 + i12*p.nb12];
-
-            const uint a_offset = get_aoffset() + i01*p.nb01 + i11*p.nb02 + i12*p.nb03;
             const uint d_offset = get_doffset() + i10*p.nb21 + i11*p.nb22 + i12*p.nb23;
+#ifdef DATA_A_I32
+            if (int(i01) < 0) {
+                data_d[d_offset + i00] = D_TYPE(0xFFFFFFFFu);
+                gid_y += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
+                continue;
+            }
+#endif
+            const uint a_offset = get_aoffset() + i01*p.nb01 + i11*p.nb02 + i12*p.nb03;
 
 #if defined(DATA_A_BF16)
             TEMP_TYPE v = TEMP_TYPE(bf16_to_fp32(data_a[a_offset + i00]));

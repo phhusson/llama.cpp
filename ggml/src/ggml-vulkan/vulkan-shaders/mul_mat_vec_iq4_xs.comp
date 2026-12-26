@@ -59,6 +59,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
 
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        store_zero_output(d_offset, first_row, num_rows, gl_LocalInvocationID.x);
+        return;
+    }
+#endif
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 
@@ -83,6 +89,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
+#ifdef MUL_MAT_ID
+    if (data_ids[p.ids_row_offset + gl_WorkGroupID.y] != -1)
+#endif
     init_iq_shmem(gl_WorkGroupSize);
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows

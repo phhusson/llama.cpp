@@ -26,6 +26,10 @@ layout (push_constant) uniform parameter
     uint with_norm;
     float output_scale;
     float output_bias;
+    uint prune_mode;
+    float prune_thresh;
+    uint prune_kmin;
+    uint prune_flags;
 };
 
 layout(local_size_x_id = 0, local_size_y = 4, local_size_z = 1) in;
@@ -157,6 +161,8 @@ void main() {
     float wt_sum = 0.f;
 
     float output_weights[experts_per_thread];
+    uint  selected_id = 0u;
+    const bool do_prune = (prune_mode != 0u) && (n_expert_used <= WARP_SIZE);
 
     [[unroll]]
     for (int i = 0; i < experts_per_thread; i++) {
@@ -194,15 +200,22 @@ void main() {
 
         if ((k & (WARP_SIZE - 1)) == lane) {
             output_weights[k / WARP_SIZE] = max_val;
+            if (do_prune) {
+                selected_id = max_expert;
+            }
         }
 
         if ((max_expert & (WARP_SIZE - 1)) == lane) {
             selection_probs[max_expert / WARP_SIZE] = -INFINITY;
 
-            ids[ids_offset + k] = max_expert;
+            if (!do_prune) {
+                ids[ids_offset + k] = max_expert;
+            }
             wt_sum += max_val;
         }
     }
+
+    const float raw_w = (lane < n_expert_used) ? output_weights[0] : 0.0f;
 
     if (with_norm != 0) {
         wt_sum              = subgroupAdd(wt_sum);
@@ -217,6 +230,44 @@ void main() {
 
     if (gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
         softmax_warp_inplace(output_weights, n_expert_used, lane, true);
+    }
+
+    if (do_prune) {
+        const bool  is_active  = lane < n_expert_used;
+        const float w          = is_active ? output_weights[0] : 0.0f;
+        const float w0         = subgroupShuffle(w, 0);
+        const float orig_sum   = subgroupAdd(w);
+        const float prefix     = subgroupExclusiveAdd(w);
+        const float raw_prefix = subgroupExclusiveAdd(raw_w);
+        const uint  kmin       = max(prune_kmin, 1u);
+
+        bool keep = is_active;
+        if (is_active && lane >= kmin) {
+            if (prune_mode == 1u) {
+                keep = (prefix < prune_thresh * orig_sum);
+            } else if (prune_mode == 2u) {
+                keep = (w >= prune_thresh * w0);
+            } else if (prune_mode == 3u) {
+                keep = (w >= prune_thresh);
+            } else if (prune_mode == 4u) {
+                keep = (raw_prefix < prune_thresh);
+            }
+        }
+
+        float kept_w = keep ? w : 0.0f;
+        if ((prune_flags & 1u) != 0u) {
+            const float kept_sum = subgroupAdd(kept_w);
+            if (kept_sum > 0.0f) {
+                kept_w *= (orig_sum / kept_sum);
+            }
+        }
+
+        if (is_active) {
+            const bool no_skip = (prune_flags & 2u) != 0u;
+            ids[ids_offset + lane] = (keep || no_skip) ? selected_id : 0xFFFFFFFFu;
+            weights[weights_offset + lane] = keep ? (output_scale * kept_w + output_bias) : 0.0f;
+        }
+        return;
     }
 
     [[unroll]]

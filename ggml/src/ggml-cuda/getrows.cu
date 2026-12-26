@@ -96,6 +96,14 @@ static __global__ void k_get_rows_float(
         const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
 
         dst_t * GGML_CUDA_RESTRICT dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+        if constexpr (std::is_same_v<src0_t, int32_t> && std::is_same_v<dst_t, int32_t>) {
+            if (i01 < 0) {
+                for (int64_t i00 = blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y*blockDim.x) {
+                    dst_row[i00] = -1;
+                }
+                continue;
+            }
+        }
         const src0_t * GGML_CUDA_RESTRICT src0_row = (const src0_t *)((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
 
         for (int64_t i00 = blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y*blockDim.x) {
@@ -124,6 +132,15 @@ static __global__ void k_get_rows_float_vec(
         const int i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
 
         int4       * GGML_CUDA_RESTRICT dst_row  = (int4 *)      (dst_ptr + i10*s1 + i11*s2 + i12*s3);
+        if constexpr (std::is_same_v<dst_t, int32_t>) {
+            if (i01 < 0) {
+                const int4 neg1 = make_int4(-1, -1, -1, -1);
+                for (int64_t i = blockIdx.y*blockDim.x + threadIdx.x; i < ne00v; i += gridDim.y*blockDim.x) {
+                    dst_row[i] = neg1;
+                }
+                continue;
+            }
+        }
         const int4 * GGML_CUDA_RESTRICT src0_row = (const int4 *)((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
 
         for (int64_t i = blockIdx.y*blockDim.x + threadIdx.x; i < ne00v; i += gridDim.y*blockDim.x) {

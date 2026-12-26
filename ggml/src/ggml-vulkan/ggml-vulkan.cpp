@@ -16412,6 +16412,55 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
         pc.output_bias = 0.0f;
     }
 
+    struct vk_topk_moe_prune_env {
+        uint32_t mode   = 0;
+        float    thresh = 0.0f;
+        uint32_t kmin   = 4;
+        uint32_t flags  = 0; // bit 0: renorm, bit 1: no_skip (keep ids, zero weights only)
+    };
+    static const vk_topk_moe_prune_env prune_env = []() {
+        vk_topk_moe_prune_env cfg;
+        const char * s_mode = std::getenv("LLAMA_EXPERT_PRUNE_MODE");
+        if (s_mode && s_mode[0] != '\0') {
+            if (std::strcmp(s_mode, "topp") == 0 || std::strcmp(s_mode, "1") == 0) {
+                cfg.mode = 1;
+            } else if (std::strcmp(s_mode, "minr") == 0 || std::strcmp(s_mode, "2") == 0) {
+                cfg.mode = 2;
+            } else if (std::strcmp(s_mode, "minw") == 0 || std::strcmp(s_mode, "3") == 0) {
+                cfg.mode = 3;
+            } else if (std::strcmp(s_mode, "raw_topp") == 0 || std::strcmp(s_mode, "4") == 0) {
+                cfg.mode = 4;
+            }
+        }
+        if (cfg.mode != 0) {
+            if (const char * s_th = std::getenv("LLAMA_EXPERT_PRUNE_THRESH")) {
+                cfg.thresh = std::strtof(s_th, nullptr);
+            }
+            if (const char * s_km = std::getenv("LLAMA_EXPERT_PRUNE_KMIN")) {
+                int km = std::atoi(s_km);
+                cfg.kmin = km > 0 ? (uint32_t) km : 1u;
+            }
+            if (const char * s_rn = std::getenv("LLAMA_EXPERT_PRUNE_RENORM")) {
+                if (std::atoi(s_rn) != 0) {
+                    cfg.flags |= 1u;
+                }
+            }
+            if (const char * s_ns = std::getenv("LLAMA_EXPERT_PRUNE_NO_SKIP")) {
+                if (std::atoi(s_ns) != 0) {
+                    cfg.flags |= 2u;
+                }
+            }
+            GGML_LOG_INFO("ggml_vulkan: topk_moe expert pruning enabled (mode=%u, thresh=%.4f, kmin=%u, renorm=%u, skip_ids=%u)\n",
+                cfg.mode, cfg.thresh, cfg.kmin, cfg.flags & 1u, (cfg.flags & 2u) == 0 ? 1u : 0u);
+        }
+        return cfg;
+    }();
+
+    pc.prune_mode   = prune_env.mode;
+    pc.prune_thresh = prune_env.thresh;
+    pc.prune_kmin   = prune_env.kmin;
+    pc.prune_flags  = prune_env.flags;
+
     GGML_ASSERT(n_expert_used <= n_experts);
 
     const uint32_t rows_per_block = 4;

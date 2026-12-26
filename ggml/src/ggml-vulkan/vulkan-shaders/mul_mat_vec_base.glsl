@@ -113,6 +113,12 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 
 // Applies the fused ops to the result for column j and row first_row + n, and stores it.
 void store_output(const uint j, const uint n, const uint d_offset, const uint first_row, FLOAT_TYPE value) {
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        store_result(j*p.batch_stride_d + d_offset + first_row + n, FLOAT_TYPE(0));
+        return;
+    }
+#endif
     APPLY_WEIGHT_SCALE(value, first_row + n);
 #ifdef MUL_MAT_ID
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
@@ -127,9 +133,6 @@ void store_output(const uint j, const uint n, const uint d_offset, const uint fi
         const uint expert_i0 = gl_GlobalInvocationID.y;
         const uint sidx = ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1_BATCH) != 0) ? (expert_i0 + p.expert_i1 * p.nei0) : expert_i0;
         value *= FLOAT_TYPE(data_fuse1[sidx]);
-    }
-    if (expert_skip) {
-        value = FLOAT_TYPE(0);
     }
 #else
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
@@ -152,6 +155,19 @@ const uint NUM_RESULTS = NUM_COLS * NUM_ROWS;
 bool result_in_range(const uint e) {
     return NUM_RESULTS % BLOCK_SIZE == 0 || e < NUM_RESULTS;
 }
+
+#ifdef MUL_MAT_ID
+void store_zero_output(const uint32_t d_offset, const uint32_t first_row, const uint32_t num_rows, const uint32_t tid) {
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && n < num_rows) {
+            store_result(j*p.batch_stride_d + d_offset + first_row + n, FLOAT_TYPE(0));
+        }
+    }
+}
+#endif
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {

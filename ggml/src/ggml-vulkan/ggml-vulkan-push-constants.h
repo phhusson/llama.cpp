@@ -631,6 +631,10 @@ struct vk_op_topk_moe_push_constants {
     uint32_t with_norm;
     float output_scale;
     float output_bias;
+    uint32_t prune_mode;
+    float prune_thresh;
+    uint32_t prune_kmin;
+    uint32_t prune_flags;
 };
 
 struct vk_op_add_id_push_constants {

@@ -262,7 +262,9 @@ static __global__ void cache_assign(
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e = ids[i];
         s_ids[i]       = e;
-        s_slot[e]      = map[e];
+        if (e >= 0) {
+            s_slot[e]  = map[e];
+        }
         dst[n_ids + i] = -1;
     }
     __syncthreads();
@@ -271,7 +273,7 @@ static __global__ void cache_assign(
         int n = 0;
         for (int i = 0; i < n_ids; ++i) {
             const int32_t e = s_ids[i];
-            if (s_first[e] == 0) {
+            if (e >= 0 && s_first[e] == 0) {
                 s_uniq[n] = e;
                 s_pos[n]  = i;
                 s_first[e] = ++n;
@@ -396,6 +398,15 @@ static __global__ void cache_assign(
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e      = s_ids[i];
+        if (e < 0) {
+            dst[i]           = -1;
+            dst[2*n_ids + i] = -1;
+            dst[3*n_ids + i] = -1;
+            if (carry != nullptr) {
+                dst[4*n_ids + i] = -1;
+            }
+            continue;
+        }
         const int32_t s      = s_slot[e];
         const bool    host   = s >= st.n_slots;
         const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
