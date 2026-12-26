@@ -228,6 +228,13 @@ typedef struct {
 } block_qtip_1_25;
 static_assert(sizeof(block_qtip_1_25) == 44, "wrong qtip_1_25 block size/padding");
 
+#define QK_QTIP_2_0 256
+typedef struct {
+    float    d;          // per-256-weight scale
+    uint32_t qs[16];     // 128 pairs x 4 bits = 512 bits (L_win=14, L_state=10, V=2, k=4)
+} block_qtip_2_0;
+static_assert(sizeof(block_qtip_2_0) == 68, "wrong qtip_2_0 block size/padding");
+
 // 1-mul SWAR 4-nibble Irwin-Hall hash -> packed 16-bit (w0 in low byte, w1 in high byte), both in [-120, +120]
 static inline uint32_t ggml_qtip_hash_i8x2(uint32_t edge) {
     uint32_t h = edge * 0x9E3779B9u;

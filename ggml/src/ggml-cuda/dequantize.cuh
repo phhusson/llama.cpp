@@ -583,3 +583,16 @@ static __device__ __forceinline__ void dequantize_qtip_1_25(const void * vx, con
         y[4 * p + 3] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)( q4 >> 24));
     }
 }
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_qtip_2_0(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_qtip_2_0 * x = (const block_qtip_2_0 *) vx + ibs;
+    const float d = x->d;
+    dst_t * y = yy + tid * 8;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t pr = qtip_hash_i8x2_dev(qtip_extract_14_dev(x->qs, 4 * (tid * 4 + p) - 10));
+        y[2 * p + 0] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(pr & 0xFFu));
+        y[2 * p + 1] = ggml_cuda_cast<dst_t>(d * (float)(int8_t)(pr >> 8));
+    }
+}

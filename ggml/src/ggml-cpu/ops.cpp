@@ -5615,6 +5615,13 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_D4_INT8:
+        case GGML_TYPE_E8_INT8:
+        case GGML_TYPE_QTIP_2_5:
+        case GGML_TYPE_QTIP_3_0:
+        case GGML_TYPE_QTIP_1_5:
+        case GGML_TYPE_QTIP_1_25:
+        case GGML_TYPE_QTIP_2_0:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;

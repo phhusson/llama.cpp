@@ -1653,6 +1653,43 @@ static __device__ __forceinline__ float vec_dot_qtip_1_25_q8_1(
     return bx->d * __low2float(by->ds) * (float) sumi;
 }
 
+#define VDR_QTIP_2_0_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_qtip_2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_qtip_2_0 * bx = (const block_qtip_2_0 *) vbq + kbx;
+    const block_q8_1     * by = bq8_1 + iqs; // iqs = b32 in 0..7
+
+    int sumi = 0;
+#pragma unroll
+    for (int g0 = 0; g0 < 4; ++g0) {
+        const int p0 = iqs * 16 + g0 * 4;
+        const int b0 = p0 * 4 - 10;
+        uint32_t raw;
+        if (b0 < 0) {
+            raw = bx->qs[0] << (uint32_t)(-b0);
+        } else {
+            const uint32_t w = (uint32_t) b0 >> 5;
+            const uint32_t r = (uint32_t) b0 & 31u;
+            raw = bx->qs[w] >> r;
+            if (r > 6u) { raw |= bx->qs[w + 1] << (32u - r); }
+        }
+        const uint32_t e0 =  raw        & 0x3FFFu;
+        const uint32_t e1 = (raw >>  4) & 0x3FFFu;
+        const uint32_t e2 = (raw >>  8) & 0x3FFFu;
+        const uint32_t e3 = (raw >> 12) & 0x3FFFu;
+        const int v0 = (int)(qtip_hash_i8x2_dev(e0) | (qtip_hash_i8x2_dev(e1) << 16));
+        const int v1 = (int)(qtip_hash_i8x2_dev(e2) | (qtip_hash_i8x2_dev(e3) << 16));
+        const int u0 = get_int_b4(by->qs, g0 * 2 + 0);
+        const int u1 = get_int_b4(by->qs, g0 * 2 + 1);
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+    }
+
+    return bx->d * __low2float(by->ds) * (float) sumi;
+}
+
 // The 6-bit scales 4*ksc .. 4*ksc + 3 of a q3_K block, minus 32, as int8.
 static __device__ __forceinline__ int unpack_scales_q3_K(const uint8_t * scales, const int ksc) {
     const int sc_low  = (get_int_b2(scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;

@@ -134,7 +134,8 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
     } else if (tensor->type == GGML_TYPE_QTIP_2_5 || tensor->type == GGML_TYPE_QTIP_3_0 ||
-               tensor->type == GGML_TYPE_QTIP_1_5 || tensor->type == GGML_TYPE_QTIP_1_25) {
+               tensor->type == GGML_TYPE_QTIP_1_5 || tensor->type == GGML_TYPE_QTIP_1_25 ||
+               tensor->type == GGML_TYPE_QTIP_2_0) {
         // quantize_row_qtip_*_ref is a zero-fill stub (QTIP requires Viterbi search);
         // populate realistic non-zero scales and full-entropy random 32-bit bitstreams
         // so both correctness tests and perf benchmarks exercise all 14-bit hash states.
@@ -13604,7 +13605,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
     GGML_TYPE_D4_INT8, GGML_TYPE_E8_INT8,
-    GGML_TYPE_QTIP_2_5, GGML_TYPE_QTIP_3_0, GGML_TYPE_QTIP_1_5, GGML_TYPE_QTIP_1_25,
+    GGML_TYPE_QTIP_2_5, GGML_TYPE_QTIP_3_0, GGML_TYPE_QTIP_1_5, GGML_TYPE_QTIP_1_25, GGML_TYPE_QTIP_2_0,
 };
 
 static const ggml_type base_types[] = {
@@ -13636,7 +13637,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
     GGML_TYPE_D4_INT8, GGML_TYPE_E8_INT8,
-    GGML_TYPE_QTIP_2_5, GGML_TYPE_QTIP_3_0, GGML_TYPE_QTIP_1_5, GGML_TYPE_QTIP_1_25,
+    GGML_TYPE_QTIP_2_5, GGML_TYPE_QTIP_3_0, GGML_TYPE_QTIP_1_5, GGML_TYPE_QTIP_1_25, GGML_TYPE_QTIP_2_0,
     GGML_TYPE_BF16,
 };
 

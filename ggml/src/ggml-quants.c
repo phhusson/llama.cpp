@@ -6169,3 +6169,34 @@ size_t quantize_qtip_1_25(const float * GGML_RESTRICT src, void * GGML_RESTRICT 
     }
     return (size_t) nrows * row_size;
 }
+
+void dequantize_row_qtip_2_0(const block_qtip_2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_QTIP_2_0 == 0);
+    const int64_t nb = k / QK_QTIP_2_0;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = x[ib].d;
+        const uint32_t * qs = x[ib].qs;
+        float * out = y + ib * QK_QTIP_2_0;
+        for (int t = 0; t < 128; ++t) {
+            const uint32_t p = ggml_qtip_hash_i8x2(ggml_qtip_extract_14(qs, 4 * t - 10));
+            out[2 * t + 0] = d * (float)(int8_t)(p & 0xFFu);
+            out[2 * t + 1] = d * (float)(int8_t)(p >> 8);
+        }
+    }
+}
+
+void quantize_row_qtip_2_0_ref(const float * GGML_RESTRICT x, block_qtip_2_0 * GGML_RESTRICT y, int64_t k) {
+    UNUSED(x);
+    assert(k % QK_QTIP_2_0 == 0);
+    memset(y, 0, (size_t)(k / QK_QTIP_2_0) * sizeof(block_qtip_2_0));
+}
+
+size_t quantize_qtip_2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    UNUSED(imatrix);
+    assert(n_per_row % QK_QTIP_2_0 == 0);
+    const size_t row_size = (size_t)(n_per_row / QK_QTIP_2_0) * sizeof(block_qtip_2_0);
+    for (int64_t r = 0; r < nrows; ++r) {
+        quantize_row_qtip_2_0_ref(src + r * n_per_row, (block_qtip_2_0 *)((char *) dst + r * row_size), n_per_row);
+    }
+    return (size_t) nrows * row_size;
+}

@@ -329,7 +329,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 
     // D4_INT8 / E8_INT8 / QTIP_2_5 / QTIP_3_0: INT8 WMMA (mul_mmq_cm1) shaders only
     if (!f16acc && coopmat) {
-        for (const std::string tname : {"d4_int8", "e8_int8", "qtip_2_5", "qtip_3_0", "qtip_1_5", "qtip_1_25"}) {
+        for (const std::string tname : {"d4_int8", "e8_int8", "qtip_2_5", "qtip_3_0", "qtip_1_5", "qtip_1_25", "qtip_2_0"}) {
             const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
             const std::map<std::string, std::string> float_type_dict = {
                 {"FLOAT_TYPE",   FLOAT_TYPE(1, "iq3_s")},
@@ -551,7 +551,7 @@ void process_shaders() {
         string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
     }
 
-    for (const std::string tname : {"d4_int8", "e8_int8", "qtip_2_5", "qtip_3_0", "qtip_1_5", "qtip_1_25"}) {
+    for (const std::string tname : {"d4_int8", "e8_int8", "qtip_2_5", "qtip_3_0", "qtip_1_5", "qtip_1_25", "qtip_2_0"}) {
         const std::string data_a_key = "DATA_A_" + to_uppercase(tname);
         string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
@@ -1098,7 +1098,7 @@ void write_output_files(const char * header, const char * source) {
         }
     }
 
-    for (const std::string tname : {"d4_int8", "e8_int8", "qtip_2_5", "qtip_3_0", "qtip_1_5", "qtip_1_25"}) {
+    for (const std::string tname : {"d4_int8", "e8_int8", "qtip_2_5", "qtip_3_0", "qtip_1_5", "qtip_1_25", "qtip_2_0"}) {
         write_dmmv(tname, "q8_1", false, "");
         write_dmmv(tname, "q8_1", true, "");
         const std::string suffix = "_id_coalesced_" + tname + "_q8_1_f32";

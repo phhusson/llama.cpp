@@ -244,6 +244,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_QTIP_1_25> {
     static constexpr int bs = sizeof(block_qtip_1_25);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_QTIP_2_0> {
+    static constexpr int qk = QK_QTIP_2_0;
+    static constexpr int qr = 1;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_qtip_2_0);
+};
+
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,

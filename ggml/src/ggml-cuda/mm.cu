@@ -542,7 +542,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     }
 
     // D4_INT8/E8_INT8 have no MMQ kernel; chunk ne2 <= 64 via MMVQ to keep CUDA graphs & async execution
-    if ((src0->type == GGML_TYPE_D4_INT8 || src0->type == GGML_TYPE_E8_INT8 || src0->type == GGML_TYPE_QTIP_2_5 || src0->type == GGML_TYPE_QTIP_3_0 || src0->type == GGML_TYPE_QTIP_1_5 || src0->type == GGML_TYPE_QTIP_1_25) &&
+    if ((src0->type == GGML_TYPE_D4_INT8 || src0->type == GGML_TYPE_E8_INT8 || src0->type == GGML_TYPE_QTIP_2_5 || src0->type == GGML_TYPE_QTIP_3_0 || src0->type == GGML_TYPE_QTIP_1_5 || src0->type == GGML_TYPE_QTIP_1_25 || src0->type == GGML_TYPE_QTIP_2_0) &&
             dst->ne[2] <= 64 &&
             (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
             (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16)) {
@@ -613,7 +613,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return false;
         }
 
-        if ((src0->type == GGML_TYPE_D4_INT8 || src0->type == GGML_TYPE_E8_INT8 || src0->type == GGML_TYPE_QTIP_2_5 || src0->type == GGML_TYPE_QTIP_3_0 || src0->type == GGML_TYPE_QTIP_1_5 || src0->type == GGML_TYPE_QTIP_1_25) && ne2 <= 64) {
+        if ((src0->type == GGML_TYPE_D4_INT8 || src0->type == GGML_TYPE_E8_INT8 || src0->type == GGML_TYPE_QTIP_2_5 || src0->type == GGML_TYPE_QTIP_3_0 || src0->type == GGML_TYPE_QTIP_1_5 || src0->type == GGML_TYPE_QTIP_1_25 || src0->type == GGML_TYPE_QTIP_2_0) && ne2 <= 64) {
             for (int64_t tok0 = 0; tok0 < ne2; tok0 += MMVQ_MAX_BATCH_SIZE) {
                 const int64_t chunk = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne2 - tok0);
 

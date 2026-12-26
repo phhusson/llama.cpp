@@ -266,6 +266,7 @@ extern "C" {
         GGML_TYPE_QTIP_3_0 = 47,
         GGML_TYPE_QTIP_1_5 = 48,
         GGML_TYPE_QTIP_1_25 = 49,
+        GGML_TYPE_QTIP_2_0 = 50,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

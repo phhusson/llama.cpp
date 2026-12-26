@@ -695,7 +695,7 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 #endif
 }
 
-#elif defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25)
+#elif defined(DATA_A_QTIP_2_5) || defined(DATA_A_QTIP_3_0) || defined(DATA_A_QTIP_1_5) || defined(DATA_A_QTIP_1_25) || defined(DATA_A_QTIP_2_0)
 
 #if defined(DATA_A_QTIP_2_5)
 #define QTIP_N_U32        21u
@@ -725,6 +725,13 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 #define QTIP_B_LEAD       9u
 #define QTIP_R_NEVER_ZERO 1
 #define QTIP_FOUR_EDGES   0
+#elif defined(DATA_A_QTIP_2_0)
+#define QTIP_N_U32        17u
+#define QTIP_P_MULT       4u
+#define QTIP_B_STEP       4u
+#define QTIP_B_LEAD       10u
+#define QTIP_R_NEVER_ZERO 1
+#define QTIP_FOUR_EDGES   1
 #endif
 
 struct block_a_prefetch {
