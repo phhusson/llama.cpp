@@ -390,6 +390,18 @@ int32_t llama_dfly2_draft_block(
         const char * env = std::getenv("GGML_DFLY2_PROFILE");
         return env && std::atoi(env) != 0;
     }();
+    static const float dfly2_p_min = []() -> float {
+        const char * env = std::getenv("GGML_DFLY2_P_MIN");
+        return (env && env[0]) ? std::strtof(env, nullptr) : 0.0f;
+    }();
+    static const bool dfly2_p_per_tok = []() {
+        const char * env = std::getenv("GGML_DFLY2_P_MODE");
+        return env && std::strcmp(env, "per") == 0;
+    }();
+    static const int32_t dfly2_n_min = []() -> int32_t {
+        const char * env = std::getenv("GGML_DFLY2_N_MIN");
+        return (env && env[0]) ? std::atoi(env) : 0;
+    }();
     static int profile_calls = 0;
 
     const int64_t t0_us = ggml_time_us();
@@ -666,6 +678,9 @@ int32_t llama_dfly2_draft_block(
     }
 
     llama_token prev_tok = anchor_token;
+    float cum_p = 1.0f;
+    int32_t n_emitted = 0;
+    std::vector<float> fine_host;
     for (int32_t slot = 0; slot <= n_draft; ++slot) {
         std::vector<uint8_t> gbuf(ggml_tensor_overhead() * 512 + ggml_graph_overhead_custom(512, false));
         ggml_init_params ip = { gbuf.size(), gbuf.data(), true };
@@ -812,16 +827,24 @@ int32_t llama_dfly2_draft_block(
         ggml_tensor * attn_delta = ggml_mul_mat(ctx0, model->stage_c.attn_o_proj, ggml_reshape_2d(ctx0, attn_comb, n_head * n_hd, 1));
         ggml_tensor * z_k = dfly2_rms_norm(ctx0, ggml_add(ctx0, inp_h_k, ggml_add(ctx0, delta, attn_delta)), model->final_out_norm, eps);
         ggml_tensor * out_tok = nullptr;
-        if (inp_cands) {
+        ggml_tensor * out_fine = nullptr;
+        if (inp_cands && dfly2_p_min > 0.0f) {
+            ggml_tensor * w_sub = ggml_get_rows(ctx0, model_tgt->output, inp_cands); // [H, k_short]
+            out_fine = ggml_mul_mat(ctx0, w_sub, z_k);                               // [k_short, 1]
+            ggml_set_output(out_fine);
+            ggml_build_forward_expand(gf, out_fine);
+        } else if (inp_cands) {
             ggml_tensor * w_sub  = ggml_get_rows(ctx0, model_tgt->output, inp_cands); // [H, k_short]
             ggml_tensor * fine   = ggml_mul_mat(ctx0, w_sub, z_k);                    // [k_short, 1]
             ggml_tensor * best_k = ggml_argmax(ctx0, fine);                           // [1] I32
             out_tok = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_cands, 1, k_short), best_k), 1);
+            ggml_set_output(out_tok);
+            ggml_build_forward_expand(gf, out_tok);
         } else {
             out_tok = dfly2_lm_head_argmax(ctx0, model_tgt->output, z_k);
+            ggml_set_output(out_tok);
+            ggml_build_forward_expand(gf, out_tok);
         }
-        ggml_set_output(out_tok);
-        ggml_build_forward_expand(gf, out_tok);
 
         ggml_backend_sched_reset(sched);
         if (!ggml_backend_sched_alloc_graph(sched, gf)) {
@@ -870,19 +893,48 @@ int32_t llama_dfly2_draft_block(
         }
 
         int32_t tok_id = 0;
-        ggml_backend_tensor_get(out_tok, &tok_id, 0, sizeof(int32_t));
-        out_tokens[slot - 1] = tok_id;
-        prev_tok = tok_id;
+        bool stop_early = false;
+        if (out_fine) {
+            fine_host.resize((size_t) k_short);
+            ggml_backend_tensor_get(out_fine, fine_host.data(), 0, (size_t) k_short * sizeof(float));
+            int64_t best_i = 0;
+            float max_l = fine_host[0];
+            for (int64_t j = 1; j < k_short; ++j) {
+                if (fine_host[j] > max_l) {
+                    max_l = fine_host[j];
+                    best_i = j;
+                }
+            }
+            double sum_e = 0.0;
+            for (int64_t j = 0; j < k_short; ++j) {
+                sum_e += std::exp((double) (fine_host[j] - max_l));
+            }
+            const float p_slot = (float) (1.0 / sum_e);
+            cum_p *= p_slot;
+            const float p_chk = dfly2_p_per_tok ? p_slot : cum_p;
+            tok_id = shortlist_host[(size_t) (slot - 1) * (size_t) k_short + (size_t) best_i];
+            if (p_chk < dfly2_p_min && n_emitted >= dfly2_n_min) {
+                stop_early = true;
+            }
+        } else {
+            ggml_backend_tensor_get(out_tok, &tok_id, 0, sizeof(int32_t));
+        }
         ggml_free(ctx0);
+        if (stop_early) {
+            break;
+        }
+        out_tokens[slot - 1] = tok_id;
+        n_emitted = slot;
+        prev_tok = tok_id;
     }
 
     if (profile_dfly2 && profile_calls < 5) {
         ++profile_calls;
         const int64_t t2_us = ggml_time_us();
-        LLAMA_LOG_INFO("dfly2 profile: M_b=%zu M_c=%zu k_short=%lld g1=%.2f ms g2=%.2f ms tot=%.2f ms\n",
-                sel_cells_b[0].size(), sel_cells_c.size(), (long long) k_short,
+        LLAMA_LOG_INFO("dfly2 profile: M_b=%zu M_c=%zu k_short=%lld n_emitted=%d/%d g1=%.2f ms g2=%.2f ms tot=%.2f ms\n",
+                sel_cells_b[0].size(), sel_cells_c.size(), (long long) k_short, n_emitted, n_draft,
                 (t1_us - t0_us) / 1000.0, (t2_us - t1_us) / 1000.0, (t2_us - t0_us) / 1000.0);
     }
 
-    return n_draft;
+    return n_emitted;
 }
