@@ -291,7 +291,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t target_sched = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -300,15 +300,20 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    ggml_backend_sched_t get_sched_active() const {
+        return sched_active ? sched_active : sched.get();
+    }
+
+    void graph_cache_reset(bool free_children = false);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   target_sched = nullptr) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t target_sched) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -342,7 +347,7 @@ private:
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
     // pin the graph to a single compute device: the first for batched (pp) graphs, the last for token generation
-    void sched_update_preferred_backend(uint32_t n_tokens);
+    void sched_update_preferred_backend(uint32_t n_tokens, ggml_backend_sched_t target_sched = nullptr);
     bool graph_pinned_backend = false;
     // pp/tg device names for GGML_SPLIT_PPTG_DEVICES, empty when the feature is disabled
     std::string split_pptg_pp;
@@ -491,11 +496,48 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
-    llm_graph_result_ptr gf_res_reserve;
+    struct graph_cache_key {
+        uint32_t       n_tokens   = 0;
+        uint32_t       n_seqs     = 0;
+        uint32_t       n_outputs  = 0;
+        llama_seq_id   seq0       = -1;
+        llm_graph_type gtype      = LLM_GRAPH_TYPE_DEFAULT;
+        bool           equal_seqs = false;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+        bool operator==(const graph_cache_key & other) const {
+            return n_tokens   == other.n_tokens
+                && n_seqs     == other.n_seqs
+                && n_outputs  == other.n_outputs
+                && seq0       == other.seq0
+                && gtype      == other.gtype
+                && equal_seqs == other.equal_seqs;
+        }
+    };
+
+    struct graph_cache_entry {
+        llm_graph_result_ptr   res;
+        // child scheduler sharing the compute buffer pool of `sched`; null for slot 0 (uses `sched` directly)
+        ggml_backend_sched_ptr child_sched;
+        graph_cache_key        key;
+        uint64_t               last_use = 0;
+        bool                   active   = false;
+    };
+
+    ggml_backend_sched_t entry_sched(const graph_cache_entry & entry) const {
+        return entry.child_sched ? entry.child_sched.get() : sched.get();
+    }
+
+    // Multi-B LRU graph cache: each entry owns its own graph arena (distinct CUDA graph keys / Vulkan epilogue uids)
+    // and child scheduler sharing `sched`'s compute buffer pool (zero extra VRAM).
+    std::vector<graph_cache_entry> gf_cache;
+    size_t   gf_cache_max_entries = 12;
+    uint64_t gf_cache_use_counter = 0;
+    size_t   gf_cache_sched_nodes = 0; // node hint from sched_reserve() for sizing child schedulers
+
+    // scheduler that owns the currently active (most recently built/computed) graph
+    ggml_backend_sched_t sched_active = nullptr;
+
+    llm_graph_result_ptr gf_res_reserve;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

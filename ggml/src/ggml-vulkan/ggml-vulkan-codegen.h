@@ -179,7 +179,7 @@ struct vk_epilogue {
 // graphs. Before a new graph would take it over max_nodes nodes, the graphs computed least recently
 // are dropped.
 struct vk_epilogue_cache {
-    static constexpr size_t max_nodes = 32768; // ~5 MB
+    static constexpr size_t max_nodes = 131072; // ~20 MB max; avoids thrashing with multi-B graph cache
 
     struct graph {
         uint64_t                 last_use = 0;
