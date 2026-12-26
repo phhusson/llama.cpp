@@ -1656,6 +1656,39 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
+    if (const char * map_env = std::getenv("LLAMA_EXPERT_USED_MAP"); map_env && map_env[0] != '\0') {
+        std::vector<uint32_t> vals;
+        const char * p = map_env;
+        while (*p) {
+            while (*p == ' ' || *p == ',' || *p == ';' || *p == '[' || *p == ']') {
+                ++p;
+            }
+            if (!*p) {
+                break;
+            }
+            char * end = nullptr;
+            const unsigned long v = std::strtoul(p, &end, 10);
+            if (end == p) {
+                throw std::runtime_error(format("invalid LLAMA_EXPERT_USED_MAP: '%s'", map_env));
+            }
+            vals.push_back((uint32_t) v);
+            p = end;
+        }
+        if (vals.size() == 1) {
+            for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+                if (hparams.n_expert_used_arr[il] > 0) {
+                    hparams.n_expert_used_arr[il] = vals[0];
+                }
+            }
+        } else if (!vals.empty()) {
+            const uint32_t lim = std::min<uint32_t>((uint32_t) vals.size(), hparams.n_layer_all);
+            for (uint32_t il = 0; il < lim; ++il) {
+                hparams.n_expert_used_arr[il] = vals[il];
+            }
+        }
+        LLAMA_LOG_INFO("%s: applied LLAMA_EXPERT_USED_MAP (%zu entries, max=%u)\n",
+                __func__, vals.size(), hparams.n_expert_used_max());
+    }
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
@@ -2909,7 +2942,7 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: f_attn_value_scale    = %.4f\n",   __func__, hparams.f_attn_value_scale);
         LLAMA_LOG_INFO("%s: n_ff                  = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_ff(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert              = %u\n",     __func__, hparams.n_expert);
-        LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
+        LLAMA_LOG_INFO("%s: n_expert_used         = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_expert_used(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
         LLAMA_LOG_INFO("%s: causal attn           = %d\n",     __func__, hparams.causal_attn);
