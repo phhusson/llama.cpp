@@ -1011,7 +1011,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     graph_cache_reset(/*free_children =*/ true);
-    gf_cache_sched_nodes = 0;
+    gf_cache_nodes_pp = 0;
+    gf_cache_nodes_tg = 0;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1089,7 +1090,7 @@ void llama_context::sched_reserve() {
         n_nodes_pp         = ggml_graph_n_nodes(gf);
         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_pp = this->n_input_tensors;
-        gf_cache_sched_nodes = std::max(gf_cache_sched_nodes, (size_t) n_nodes_pp);
+        gf_cache_nodes_pp  = (size_t) n_nodes_pp + model.n_tensors() + (size_t) n_input_tensors_pp;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
     }
@@ -1118,7 +1119,7 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
-        gf_cache_sched_nodes = std::max(gf_cache_sched_nodes, (size_t) n_nodes_tg);
+        gf_cache_nodes_tg  = (size_t) n_nodes_tg + model.n_tensors() + (size_t) n_input_tensors_tg;
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -2181,8 +2182,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (target == nullptr && gf_cache.size() < gf_cache_max_entries) {
                 graph_cache_entry next;
                 const size_t max_nodes   = this->graph_max_nodes();
-                const size_t child_nodes = gf_cache_sched_nodes > 0
-                    ? std::min<size_t>(max_nodes, std::max<size_t>(2048, gf_cache_sched_nodes * 2))
+                const size_t hint_nodes  = (ubatch.n_tokens <= 32 && gf_cache_nodes_tg > 0)
+                    ? gf_cache_nodes_tg
+                    : std::max(gf_cache_nodes_pp, gf_cache_nodes_tg);
+                const size_t child_nodes = hint_nodes > 0
+                    ? std::min<size_t>(max_nodes, std::max<size_t>(1024, hint_nodes + hint_nodes / 4))
                     : max_nodes;
 
                 next.res = std::make_unique<llm_graph_result>(max_nodes);

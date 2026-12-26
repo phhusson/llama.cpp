@@ -530,9 +530,10 @@ private:
     // Multi-B LRU graph cache: each entry owns its own graph arena (distinct CUDA graph keys / Vulkan epilogue uids)
     // and child scheduler sharing `sched`'s compute buffer pool (zero extra VRAM).
     std::vector<graph_cache_entry> gf_cache;
-    size_t   gf_cache_max_entries = 12;
-    uint64_t gf_cache_use_counter = 0;
-    size_t   gf_cache_sched_nodes = 0; // node hint from sched_reserve() for sizing child schedulers
+    size_t   gf_cache_max_entries  = 12;
+    uint64_t gf_cache_use_counter  = 0;
+    size_t   gf_cache_nodes_pp     = 0; // node+leaf hint from sched_reserve() for batched graphs
+    size_t   gf_cache_nodes_tg     = 0; // node+leaf hint from sched_reserve() for small decode graphs
 
     // scheduler that owns the currently active (most recently built/computed) graph
     ggml_backend_sched_t sched_active = nullptr;
