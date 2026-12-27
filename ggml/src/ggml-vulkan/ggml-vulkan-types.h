@@ -1341,13 +1341,15 @@ struct vk_semaphore {
 
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
-    std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
+    std::vector<std::pair<vk::Event, uint64_t>> events_submitted; // (event, tl_semaphore value when safe to reset)
     vk::Event event;
-    bool has_event;
+    bool has_event = false;
 
     // optional host fence, submitted alongside the event, used to export a sync_file
     vk::Fence fence;
+    uint64_t fence_sem_value = 0;
     bool has_fence = false;
+    std::vector<std::pair<vk::Fence, uint64_t>> fences_retired;
 
     vk_semaphore tl_semaphore;
     vk_command_buffer* cmd_buffer = nullptr;

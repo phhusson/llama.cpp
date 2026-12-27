@@ -2654,18 +2654,49 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         ggml_backend_fence_free(fence);
     };
 
+    // Only create/record per-split fence events for splits that have a downstream cross-backend consumer.
+    // On single-split or single-backend graphs this avoids redundant submits, external fence allocations,
+    // and unconsumed backend events on every compute pass.
+    std::vector<uint8_t> split_needs_fence;
+    if (sched->n_splits > 1) {
+        split_needs_fence.assign(sched->n_splits, 0);
+        for (int i = 0; i < sched->n_splits; i++) {
+            const struct ggml_backend_sched_split * s = &splits[i];
+            if (i > 0 && splits[i - 1].backend_id != s->backend_id) {
+                const bool has_copy_inputs = s->n_inputs > 0 && std::any_of(s->inputs, s->inputs + s->n_inputs, [](const ggml_backend_sched_split_input & input) {
+                    return !(input.tensor->flags & GGML_TENSOR_FLAG_INPUT) && !ggml_is_empty(input.tensor);
+                });
+                if (!has_copy_inputs) {
+                    split_needs_fence[i - 1] = 1;
+                }
+            }
+            for (int k = 0; k < s->n_fence_producers; k++) {
+                const int prod = s->fence_producers[k];
+                if (prod >= 0 && prod < sched->n_splits) {
+                    split_needs_fence[prod] = 1;
+                }
+            }
+        }
+    }
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-        // create an event for this split, tied to the backend device
-        if (split->fence_event != NULL && split->fence_event->device != split_backend->device) {
-            ggml_backend_event_free(split->fence_event);
-            split->fence_event = NULL;
-        }
-        if (split->fence_event == NULL) {
-            split->fence_event = ggml_backend_event_new(split_backend->device);
+        const bool need_fence = !split_needs_fence.empty()
+            && split_needs_fence[split_id] != 0
+            && split_backend->iface.event_export_fence != NULL;
+
+        if (need_fence) {
+            // create an event for this split, tied to the backend device
+            if (split->fence_event != NULL && split->fence_event->device != split_backend->device) {
+                ggml_backend_event_free(split->fence_event);
+                split->fence_event = NULL;
+            }
+            if (split->fence_event == NULL) {
+                split->fence_event = ggml_backend_event_new(split_backend->device);
+            }
         }
 
         // ensure the previous split's async work has completed before we start
@@ -2754,7 +2785,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
-        if (split->fence_event != NULL) {
+        if (need_fence && split->fence_event != NULL) {
             ggml_backend_event_record(split->fence_event, split_backend);
         }
 

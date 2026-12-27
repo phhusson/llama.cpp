@@ -21323,6 +21323,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     }
 }
 
+static void ggml_vk_event_reclaim_completed(const vk_device & device, vk_event * vkev, uint64_t completed) {
+    size_t write = 0;
+    for (size_t i = 0; i < vkev->events_submitted.size(); ++i) {
+        auto & entry = vkev->events_submitted[i];
+        if (entry.second <= completed) {
+            device->device.resetEvent(entry.first);
+            vkev->events_free.push_back(entry.first);
+        } else {
+            vkev->events_submitted[write++] = entry;
+        }
+    }
+    vkev->events_submitted.resize(write);
+
+    write = 0;
+    for (size_t i = 0; i < vkev->fences_retired.size(); ++i) {
+        auto & entry = vkev->fences_retired[i];
+        if (entry.second <= completed) {
+            device->device.destroyFence(entry.first);
+        } else {
+            vkev->fences_retired[write++] = entry;
+        }
+    }
+    vkev->fences_retired.resize(write);
+}
+
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_record(backend=" << backend << ", event=" << event << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -21333,9 +21358,24 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
+    const uint64_t next_sem_val = vkev->tl_semaphore.value + 1;
+
     if (vkev->has_event) {
-        // Move existing event into submitted
-        vkev->events_submitted.push_back(vkev->event);
+        // Move existing event into submitted; safe to reset once next_sem_val completes
+        // (strictly after both the prior vkCmdSetEvent and any intervening vkCmdWaitEvents).
+        vkev->events_submitted.push_back({ vkev->event, next_sem_val });
+    }
+
+    // Reclaim completed events/fences even if event_synchronize() is never called
+    // (e.g. scheduler split->fence_event exported as sync_file).
+    if ((!vkev->events_submitted.empty() && vkev->events_free.empty()) || !vkev->fences_retired.empty() || vkev->has_fence) {
+        const uint64_t completed = ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s);
+        ggml_vk_event_reclaim_completed(ctx->device, vkev, completed);
+        if (vkev->has_fence && vkev->fence_sem_value <= completed) {
+            ctx->device->device.destroyFence(vkev->fence);
+            vkev->fence = vk::Fence();
+            vkev->has_fence = false;
+        }
     }
 
     // Grab the next event and record it, create one if necessary
@@ -21350,26 +21390,29 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
 
     ggml_vk_set_event(compute_ctx, vkev->event);
 
-    vkev->tl_semaphore.value++;
-    compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
+    compute_ctx->s->signal_semaphores.push_back({ vkev->tl_semaphore.s, next_sem_val });
     ggml_vk_ctx_end(compute_ctx);
 
     // submit a host fence alongside the event so we can export a sync_file for it
     vk::Fence fence = {};
     if (ctx->device->external_fence_fd) {
         if (vkev->has_fence) {
-            ctx->device->device.destroyFence(vkev->fence);
+            vkev->fences_retired.push_back({ vkev->fence, vkev->fence_sem_value });
+            vkev->fence = vk::Fence();
+            vkev->has_fence = false;
         }
         vk::ExportFenceCreateInfo export_info;
         export_info.handleTypes = vk::ExternalFenceHandleTypeFlagBits::eSyncFd;
         vk::FenceCreateInfo fence_info;
         fence_info.pNext = &export_info;
         vkev->fence = ctx->device->device.createFence(fence_info);
+        vkev->fence_sem_value = next_sem_val;
         vkev->has_fence = true;
         fence = vkev->fence;
     }
 
     ggml_vk_submit(compute_ctx, fence);
+    vkev->tl_semaphore.value = next_sem_val;
     ctx->submit_pending = true;
     vkev->cmd_buffer = cmd_buf;
     vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
@@ -21413,8 +21456,12 @@ static ggml_backend_fence_t ggml_backend_vk_event_export_fence(ggml_backend_t ba
         fd = -1;
     }
 
-    // exporting a SYNC_FD fence consumes it, it cannot be reused
-    ctx->device->device.destroyFence(vkev->fence);
+    // exporting a SYNC_FD fence transfers its payload and resets the fence, so it can be destroyed immediately
+    if (fd >= 0) {
+        ctx->device->device.destroyFence(vkev->fence);
+    } else {
+        vkev->fences_retired.push_back({ vkev->fence, vkev->fence_sem_value });
+    }
     vkev->fence = vk::Fence();
     vkev->has_fence = false;
 
@@ -22594,15 +22641,26 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
 
     vk_event *vkev = (vk_event *)event->context;
 
-    device->device.destroySemaphore(vkev->tl_semaphore.s);
-    for (auto& event : vkev->events_free) {
-        device->device.destroyEvent(event);
+    if (vkev->tl_semaphore.value > 0) {
+        try {
+            vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, vkev->tl_semaphore.s, vkev->tl_semaphore.value};
+            (void) device->device.waitSemaphores(swi, UINT64_MAX);
+        } catch (const vk::SystemError &) {
+        }
     }
-    for (auto& event : vkev->events_submitted) {
-        device->device.destroyEvent(event);
+
+    device->device.destroySemaphore(vkev->tl_semaphore.s);
+    for (auto& ev : vkev->events_free) {
+        device->device.destroyEvent(ev);
+    }
+    for (auto& entry : vkev->events_submitted) {
+        device->device.destroyEvent(entry.first);
     }
     if (vkev->has_event) {
         device->device.destroyEvent(vkev->event);
+    }
+    for (auto& entry : vkev->fences_retired) {
+        device->device.destroyFence(entry.first);
     }
     if (vkev->has_fence) {
         device->device.destroyFence(vkev->fence);
@@ -22624,12 +22682,8 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
         VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
 
-        // Reset and move submitted events
-        for (auto& event : vkev->events_submitted) {
-            device->device.resetEvent(event);
-        }
-        vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
-        vkev->events_submitted.clear();
+        // Reset and move submitted events, and destroy completed retired fences
+        ggml_vk_event_reclaim_completed(device, vkev, val);
 
         // Finished using current command buffer so we flag for reuse
         if (vkev->cmd_buffer) {
