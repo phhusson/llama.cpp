@@ -1573,6 +1573,179 @@ struct mtmd_model_loader {
             LOG_INF("%s: model size:         %.2f MiB\n", __func__, model_size / 1024.0 / 1024.0);
             LOG_INF("%s: metadata size:      %.2f MiB\n", __func__, ggml_get_mem_size(ctx_meta.get()) / 1024.0 / 1024.0);
         }
+
+        load_hparams_hadamard(model);
+    }
+
+    void load_hparams_hadamard(mtmd_model & model) {
+        const int key_ver = gguf_find_key(ctx_gguf.get(), "prism.hadamard.version");
+        if (key_ver < 0) {
+            return;
+        }
+        const uint32_t ver = gguf_get_val_u32(ctx_gguf.get(), key_ver);
+        if (ver != 1) {
+            throw std::runtime_error(mtmd_format("%s: unsupported prism.hadamard.version: %u\n", __func__, ver));
+        }
+        int block_size_i = 0;
+        std::string transform;
+        std::string axis;
+        std::string sign_mode;
+        std::vector<std::string> weight_names;
+
+        get_u32("prism.hadamard.block_size", block_size_i, true);
+        get_string("prism.hadamard.transform", transform, true);
+        get_string("prism.hadamard.axis", axis, true);
+        get_string("prism.hadamard.sign_mode", sign_mode, true);
+        get_arr_str("prism.hadamard.weight_names", weight_names, true);
+
+        const uint32_t block_size = (uint32_t) block_size_i;
+        if (block_size == 0 || (block_size & (block_size - 1)) != 0) {
+            throw std::runtime_error(mtmd_format("%s: invalid prism.hadamard.block_size: %u\n", __func__, block_size));
+        }
+        if (transform != "normalized-sylvester-walsh-hadamard") {
+            throw std::runtime_error(mtmd_format("%s: unsupported prism.hadamard.transform: %s\n", __func__, transform.c_str()));
+        }
+        if (axis != "input-last-dimension") {
+            throw std::runtime_error(mtmd_format("%s: unsupported prism.hadamard.axis: %s\n", __func__, axis.c_str()));
+        }
+        if (sign_mode != "identity" && sign_mode != "explicit") {
+            throw std::runtime_error(mtmd_format("%s: unsupported prism.hadamard.sign_mode: %s\n", __func__, sign_mode.c_str()));
+        }
+        if (weight_names.empty()) {
+            throw std::runtime_error(mtmd_format("%s: prism.hadamard.weight_names is empty\n", __func__));
+        }
+
+        if (sign_mode == "explicit") {
+            std::vector<int> sign_widths;
+            std::vector<int> sign_values;
+            get_arr_int("prism.hadamard.sign_widths", sign_widths, true);
+            get_arr_int("prism.hadamard.sign_values", sign_values, true);
+            if (sign_widths.empty()) {
+                throw std::runtime_error(mtmd_format("%s: prism.hadamard.sign_mode is explicit but sign_widths is empty\n", __func__));
+            }
+            size_t off = 0;
+            for (const int width : sign_widths) {
+                if (width <= 0 || (uint32_t) width % block_size != 0 || off + (size_t) width > sign_values.size()) {
+                    throw std::runtime_error(mtmd_format("%s: invalid prism.hadamard sign width: %d\n", __func__, width));
+                }
+                if (model.hdmd.sign_data.count((uint32_t) width)) {
+                    throw std::runtime_error(mtmd_format("%s: duplicate prism.hadamard sign width: %d\n", __func__, width));
+                }
+                auto & vec = model.hdmd.sign_data[(uint32_t) width];
+                vec.assign(sign_values.begin() + off, sign_values.begin() + off + width);
+                for (const int32_t v : vec) {
+                    if (v != 1 && v != -1) {
+                        throw std::runtime_error(mtmd_format("%s: prism.hadamard sign values must be +/-1\n", __func__));
+                    }
+                }
+                off += (size_t) width;
+            }
+            if (off != sign_values.size()) {
+                throw std::runtime_error(mtmd_format("%s: prism.hadamard.sign_values length mismatch\n", __func__));
+            }
+        }
+
+        model.hdmd.block_size = block_size;
+        for (const auto & name : weight_names) {
+            model.hdmd.weight_names.insert(name);
+        }
+        model.max_nodes = std::max(model.max_nodes, 8192);
+    }
+
+    void load_tensors_hadamard(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+        if (model.hdmd.block_size == 0) {
+            return;
+        }
+        const uint32_t block_size = model.hdmd.block_size;
+
+        std::vector<ggml_tensor *> matched_weights;
+        std::vector<uint32_t> needed_widths;
+        std::unordered_set<uint32_t> width_seen;
+        for (const auto & name : model.hdmd.weight_names) {
+            ggml_tensor * w = ggml_get_tensor(model.ctx_data.get(), name.c_str());
+            if (!w) {
+                continue;
+            }
+            if (w->ne[0] % block_size != 0) {
+                throw std::runtime_error(mtmd_format("%s: prism.hadamard weight '%s' ne[0]=%lld not divisible by block_size=%u\n",
+                    __func__, name.c_str(), (long long) w->ne[0], block_size));
+            }
+            matched_weights.push_back(w);
+            if (!model.hdmd.sign_data.empty()) {
+                const uint32_t width = (uint32_t) w->ne[0];
+                if (!model.hdmd.sign_data.count(width)) {
+                    throw std::runtime_error(mtmd_format("%s: prism.hadamard has no sign vector for width %u (%s)\n",
+                        __func__, width, name.c_str()));
+                }
+                if (width_seen.insert(width).second) {
+                    needed_widths.push_back(width);
+                }
+            }
+        }
+        if (matched_weights.empty()) {
+            return;
+        }
+
+        ggml_init_params hparams_ctx = {
+            /*.mem_size   =*/ (1 + needed_widths.size()) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        model.hdmd.ctx_hdmd.reset(ggml_init(hparams_ctx));
+        if (!model.hdmd.ctx_hdmd) {
+            throw std::runtime_error(mtmd_format("%s: failed to init Hadamard context\n", __func__));
+        }
+
+        ggml_tensor * rot = ggml_new_tensor_2d(model.hdmd.ctx_hdmd.get(), GGML_TYPE_F32, block_size, block_size);
+        ggml_format_name(rot, "prism.hadamard.%u", block_size);
+        model.hdmd.rotation = rot;
+
+        std::unordered_map<uint32_t, ggml_tensor *> sign_tensors;
+        for (const uint32_t width : needed_widths) {
+            ggml_tensor * s = ggml_new_tensor_1d(model.hdmd.ctx_hdmd.get(), GGML_TYPE_F32, width);
+            ggml_format_name(s, "prism.hadamard.signs.%u", width);
+            sign_tensors[width] = s;
+        }
+
+        model.hdmd.buf_hdmd.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.hdmd.ctx_hdmd.get(), buft));
+        if (!model.hdmd.buf_hdmd) {
+            throw std::runtime_error(mtmd_format("%s: failed to allocate Hadamard buffer on %s\n", __func__, ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(model.hdmd.buf_hdmd.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_backend_buffer_get_size(model.hdmd.buf_hdmd.get());
+
+        if (!no_alloc) {
+            std::vector<float> hdata((size_t) block_size * block_size);
+            const float scale = 1.0f / sqrtf((float) block_size);
+            for (uint32_t row = 0; row < block_size; ++row) {
+                for (uint32_t col = 0; col < block_size; ++col) {
+                    uint32_t p = row & col;
+                    p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
+                    hdata[(size_t) row * block_size + col] = (p & 1) ? -scale : scale;
+                }
+            }
+            ggml_backend_tensor_set(rot, hdata.data(), 0, hdata.size() * sizeof(float));
+
+            for (const uint32_t width : needed_widths) {
+                const auto & svec = model.hdmd.sign_data.at(width);
+                std::vector<float> fvec(width);
+                for (uint32_t i = 0; i < width; ++i) {
+                    fvec[i] = (float) svec[i];
+                }
+                ggml_backend_tensor_set(sign_tensors[width], fvec.data(), 0, fvec.size() * sizeof(float));
+            }
+        }
+
+        for (ggml_tensor * w : matched_weights) {
+            model.hdmd.folded_weights.insert(w);
+            if (!sign_tensors.empty()) {
+                model.hdmd.weight_signs[w] = sign_tensors.at((uint32_t) w->ne[0]);
+            }
+        }
+
+        LOG_INF("%s: prism.hadamard enabled: block_size=%u, %zu folded weights, %zu sign vectors (%.2f KiB)\n",
+            __func__, block_size, matched_weights.size(), needed_widths.size(),
+            ggml_backend_buffer_get_size(model.hdmd.buf_hdmd.get()) / 1024.0);
     }
 
     void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
@@ -4769,6 +4942,7 @@ struct mtmd_model_loader {
             fin.close();
         }
 
+        load_tensors_hadamard(model, buft, no_alloc);
     }
 
     void get_bool(const std::string & key, bool & output, bool required = true) const {
@@ -4881,6 +5055,28 @@ struct mtmd_model_loader {
         const int32_t * values = (const int32_t *)gguf_get_arr_data(ctx_gguf.get(), i);
         for (size_t j = 0; j < n; ++j) {
             output[j] = values[j];
+        }
+    }
+
+    void get_arr_str(const std::string & key, std::vector<std::string> & output, bool required = true) const {
+        const int i = gguf_find_key(ctx_gguf.get(), key.c_str());
+        if (i < 0) {
+            if (required) {
+                throw std::runtime_error("Key not found: " + key);
+            }
+            return;
+        }
+        if (gguf_get_kv_type(ctx_gguf.get(), i) != GGUF_TYPE_ARRAY) {
+            throw std::runtime_error(mtmd_format("%s: key '%s' is not an array\n", __func__, key.c_str()));
+        }
+        const auto type = gguf_get_arr_type(ctx_gguf.get(), i);
+        if (type != GGUF_TYPE_STRING) {
+            throw std::runtime_error(mtmd_format("%s: array '%s' has type %d, expected %d (GGUF_TYPE_STRING)\n", __func__, key.c_str(), type, GGUF_TYPE_STRING));
+        }
+        const size_t n = gguf_get_arr_n(ctx_gguf.get(), i);
+        output.resize(n);
+        for (size_t j = 0; j < n; ++j) {
+            output[j] = gguf_get_arr_str(ctx_gguf.get(), i, j);
         }
     }
 

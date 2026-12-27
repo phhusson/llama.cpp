@@ -67,6 +67,27 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
 }
 
 ggml_tensor * mtmd_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    if (w->ne[0] > x->ne[0]) {
+        // Support zero-padded quantized weights (e.g. 1152 -> 1280, 4304 -> 4352 for 256-elem QTIP blocks)
+        if (!ggml_is_contiguous(x)) {
+            x = ggml_cont(ctx0, x);
+        }
+        x = ggml_pad(ctx0, x, (int) (w->ne[0] - x->ne[0]), 0, 0, 0);
+    }
+    if (model.hdmd.rotation != nullptr && model.hdmd.folded_weights.count(w)) {
+        auto it = model.hdmd.weight_signs.find(w);
+        if (it != model.hdmd.weight_signs.end() && it->second != nullptr) {
+            x = ggml_mul(ctx0, x, it->second);
+        }
+        const int64_t n = model.hdmd.rotation->ne[0];
+        GGML_ASSERT(x->ne[0] % n == 0);
+        ggml_tensor * r = ggml_is_contiguous(x)
+            ? ggml_reshape_2d(ctx0, x, n, ggml_nelements(x) / n)
+            : ggml_cont_2d(ctx0, x, n, ggml_nelements(x) / n);
+        r = ggml_mul_mat(ctx0, model.hdmd.rotation, r);
+        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+        x = ggml_reshape_4d(ctx0, r, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+    }
     return ggml_mul_mat(ctx0, w, x);
 }
 

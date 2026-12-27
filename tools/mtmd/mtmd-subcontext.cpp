@@ -67,7 +67,11 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data)
+        : max_nodes(max_nodes), cb_eval(cb_eval), cb_eval_user_data(cb_eval_user_data) {
+    if (const char * rel = std::getenv("MTMD_RELEASE_COMPUTE_BUF")) {
+        release_compute_on_idle = (*rel && std::strcmp(rel, "0") != 0);
+    }
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -153,6 +157,19 @@ ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> &
         gf = build();
     }
     return ggml_backend_sched_alloc_graph(sched.get(), gf) ? gf : nullptr;
+}
+
+void mtmd_backends::release_compute_buffers() {
+    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+        if (!backend_ids_changed && !graph_size_changed) {
+            static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
+        }
+    }, this);
+    if (cb_eval != nullptr) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+    }
+    last_graph_sig = 0;
 }
 
 mtmd_backends::~mtmd_backends() {

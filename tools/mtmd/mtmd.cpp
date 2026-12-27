@@ -999,6 +999,10 @@ struct mtmd_context {
                         ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
             }
         }
+        if (!no_alloc && backends->release_compute_on_idle) {
+            backends->release_compute_buffers();
+            LOG_INF("%s: released idle compute buffers (MTMD_RELEASE_COMPUTE_BUF=1)\n", __func__);
+        }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd
         // deepstack vision rows are wider (e.g. Qwen3-Omni); the audio rows are zero-padded to that width
@@ -2665,6 +2669,9 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
             one.entries.push_back(entry);
             std::vector<float> embd((size_t) n_embd_out * sctx->model.n_output_tokens(&entry));
             if (!sctx->encode_batch(ctx->n_threads, &one, embd)) {
+                if (ctx->backends->release_compute_on_idle) {
+                    ctx->backends->release_compute_buffers();
+                }
                 return 1;
             }
             GGML_ASSERT(offset + embd.size() <= out_embd.size());
@@ -2672,12 +2679,19 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
             offset += embd.size();
         }
         GGML_ASSERT(offset == out_embd.size());
+        if (ctx->backends->release_compute_on_idle) {
+            ctx->backends->release_compute_buffers();
+        }
         return 0;
     }
 
     bool ok = sctx->encode_batch(ctx->n_threads,
         &image_tokens->batch_f32,
         out_embd);
+
+    if (ctx->backends->release_compute_on_idle) {
+        ctx->backends->release_compute_buffers();
+    }
 
     return ok ? 0 : 1;
 }

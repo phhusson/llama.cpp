@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <vector>
 #include <unordered_set>
 #include <cstdint>
@@ -1256,6 +1257,19 @@ struct mtmd_model {
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
+
+    // prism.hadamard metadata & runtime rotation/sign tensors
+    struct hadamard_info {
+        uint32_t block_size = 0;
+        std::unordered_set<std::string> weight_names;
+        std::unordered_map<uint32_t, std::vector<int32_t>> sign_data;
+
+        ggml_context_ptr ctx_hdmd;
+        ggml_backend_buffer_ptr buf_hdmd;
+        ggml_tensor * rotation = nullptr; // [block_size, block_size] F32 normalized Sylvester WHT
+        std::unordered_set<const ggml_tensor *> folded_weights;
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> weight_signs;
+    } hdmd;
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;

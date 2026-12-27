@@ -47,6 +47,11 @@ struct mtmd_backends {
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
 
+    int max_nodes = 0;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+    bool release_compute_on_idle = false;
+
     // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
     int32_t n_reallocs_unexpected = 0;
 
@@ -58,6 +63,9 @@ struct mtmd_backends {
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
+
+    // release sched compute scratch buffers while idle; next alloc_graph() re-reserves on demand
+    void release_compute_buffers();
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
