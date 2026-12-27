@@ -1942,8 +1942,67 @@ private:
         }
     }
 
-    // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    bool has_busy_slots() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int64_t kv_gen_reserve(int32_t n_predict, bool need_sampling) const {
+        if (!need_sampling || n_predict == 0) {
+            return 0;
+        }
+        const int64_t cap = std::min<int64_t>(16384, std::max<int64_t>(1, n_ctx / 8));
+        if (n_predict < 0) {
+            return cap;
+        }
+        return std::min<int64_t>(n_predict, 16384);
+    }
+
+    // Check whether admitting `task` alongside currently processing slots fits in the unified KV pool.
+    // Always returns true when no other slot is busy so a single oversized request still hits normal error handling.
+    bool kv_unified_can_admit(const server_task & task, const server_slot & target_slot) const {
+        if (!params_base.kv_unified || llama_get_memory(ctx_tgt) == nullptr || is_enc_dec || !llama_get_causal_attn(ctx_tgt)) {
+            return true;
+        }
+
+        int n_busy = 0;
+        int64_t active_cells = 0;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            n_busy++;
+            const int64_t base = std::max<int64_t>(slot.prompt.n_tokens(), slot.task ? slot.task->n_tokens() : 0);
+            const int32_t n_pred_rem = slot.n_predict_max >= 0 ? std::max<int32_t>(0, slot.n_predict_max - slot.stats.n_gen) : -1;
+            const int64_t reserve = kv_gen_reserve(n_pred_rem, slot.task ? slot.task->need_sampling() : false);
+            active_cells += std::min<int64_t>(slot.n_ctx, base + reserve);
+        }
+
+        if (n_busy == 0) {
+            return true;
+        }
+
+        auto task_cells = [&](const server_task & t, int32_t slot_n_ctx) -> int64_t {
+            const int32_t n_pred = t.params.n_predict != -1 ? t.params.n_predict : params_base.n_predict;
+            return std::min<int64_t>(slot_n_ctx, (int64_t) t.n_tokens() + kv_gen_reserve(n_pred, t.need_sampling()));
+        };
+
+        int64_t needed_cells = task_cells(task, target_slot.n_ctx);
+        if (task.is_parent()) {
+            for (const auto & child : task.child_tasks) {
+                needed_cells += task_cells(child, target_slot.n_ctx);
+            }
+        }
+
+        return active_cells + needed_cells <= (int64_t) n_ctx;
+    }
+
+    // call only when the task is sure to launch on the slot (or may be deferred on unified KV restore failure)
+    bool update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -1952,7 +2011,8 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, lora);
+        if (!loaded) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1962,7 +2022,8 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                loaded = slot.prompt_load(*prompt_cache, task.tokens, lora);
+                if (!loaded) {
                     slot.prompt_clear();
                 }
             }
@@ -1971,6 +2032,8 @@ private:
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        return loaded;
     }
 
     // return true if at least one slot has been cleared
@@ -1992,6 +2055,10 @@ private:
 
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+
+                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
 
                 slot.prompt_clear();
 
@@ -3163,9 +3230,19 @@ private:
                         }
                     }
 
-                    // the task is not deferred past this point
+                    if (!kv_unified_can_admit(task, *slot)) {
+                        SRV_INF("unified KV pool busy, deferring task, id_task = %d, n_tokens = %d\n", id_task, task.n_tokens());
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    // in unified KV mode, defer if restoring the cached prompt still doesn't fit alongside busy slots
                     if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                        if (!update_prompt_cache(*slot, task) && params_base.kv_unified && has_busy_slots()) {
+                            SRV_INF("not enough free unified KV cells to restore prompt cache, deferring task, id_task = %d\n", id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
                     }
 
                     if (task.is_parent()) {
@@ -3179,6 +3256,10 @@ private:
                     }
 
                     cache_idle_slots();
+
+                    if (params_base.kv_unified && !get_free_slots(1, -1).empty()) {
+                        queue_tasks.pop_deferred_task(-1);
+                    }
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
@@ -5563,33 +5644,52 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
         // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-        auto first_result = rd.next(req.should_stop);
-        if (first_result == nullptr) {
-            GGML_ASSERT(req.should_stop());
-            return res; // connection is closed
-        }
+        // However, if the request stays queued or prefilling past sse_ping_interval,
+        // send 200 OK + SSE keep-alive headers so clients do not time out waiting for headers.
+        bool first_timeout = false;
+        const int64_t first_start_time = ggml_time_ms();
+        auto first_result = rd.next([&first_timeout, &first_start_time, sse_ping_interval, &req]() {
+            if (req.should_stop()) {
+                return true;
+            }
+            if (sse_ping_interval > 0 && ggml_time_ms() - first_start_time > (int64_t)sse_ping_interval * 1000) {
+                first_timeout = true;
+                return true;
+            }
+            return false;
+        });
 
-        if (first_result->is_error()) {
-            res->error(first_result->to_json());
-            return res;
-        }
-
-        GGML_ASSERT(
-            dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
-            dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
-        );
-
-        // next responses are streamed
-        // to be sent immediately
-        json first_result_json = first_result->to_json();
-        if (first_result_json == nullptr) {
-            res->data = ""; // simply send HTTP headers and status code
-        } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
-            res->data = format_anthropic_sse(first_result_json);
-        } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-            res->data = format_oai_resp_sse(first_result_json);
+        if (first_timeout) {
+            SRV_DBG("%s", "sending initial SSE keep-alive while waiting for first result\n");
+            res->data = ":\n\n";
         } else {
-            res->data = format_oai_sse(first_result_json);
+            if (first_result == nullptr) {
+                GGML_ASSERT(req.should_stop());
+                return res; // connection is closed
+            }
+
+            if (first_result->is_error()) {
+                res->error(first_result->to_json());
+                return res;
+            }
+
+            GGML_ASSERT(
+                dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
+                dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
+            );
+
+            // next responses are streamed
+            // to be sent immediately
+            json first_result_json = first_result->to_json();
+            if (first_result_json == nullptr) {
+                res->data = ""; // simply send HTTP headers and status code
+            } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+                res->data = format_anthropic_sse(first_result_json);
+            } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                res->data = format_oai_resp_sse(first_result_json);
+            } else {
+                res->data = format_oai_sse(first_result_json);
+            }
         }
         res->status = 200;
         res->content_type = "text/event-stream";
