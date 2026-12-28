@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
@@ -536,10 +537,12 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     }
 
     struct cuda_topk_moe_prune_env {
-        int      mode   = 0;
-        float    thresh = 0.0f;
-        int      kmin   = 4;
-        uint32_t flags  = 0; // bit 0: renorm, bit 1: no_skip
+        int                mode   = 0;
+        float              thresh = 0.0f;
+        int                kmin   = 4;
+        uint32_t           flags  = 0; // bit 0: renorm, bit 1: no_skip
+        std::vector<float> thresh_map;
+        std::vector<int>   kmin_map;
     };
     static const cuda_topk_moe_prune_env prune_env = []() {
         cuda_topk_moe_prune_env cfg;
@@ -573,11 +576,62 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                     cfg.flags |= 2u;
                 }
             }
-            GGML_LOG_INFO("ggml_cuda: topk_moe expert pruning enabled (mode=%d, thresh=%.4f, kmin=%d, renorm=%u, skip_ids=%u)\n",
-                cfg.mode, cfg.thresh, cfg.kmin, cfg.flags & 1u, (cfg.flags & 2u) == 0 ? 1u : 0u);
+            if (const char * s_tm = std::getenv("LLAMA_EXPERT_PRUNE_THRESH_MAP")) {
+                const char * p = s_tm;
+                while (*p) {
+                    while (*p == ' ' || *p == ',' || *p == ';') { ++p; }
+                    if (!*p) { break; }
+                    char * end = nullptr;
+                    float v = std::strtof(p, &end);
+                    if (end == p) { break; }
+                    cfg.thresh_map.push_back(v);
+                    p = end;
+                }
+            }
+            if (const char * s_kmm = std::getenv("LLAMA_EXPERT_PRUNE_KMIN_MAP")) {
+                const char * p = s_kmm;
+                while (*p) {
+                    while (*p == ' ' || *p == ',' || *p == ';') { ++p; }
+                    if (!*p) { break; }
+                    char * end = nullptr;
+                    long v = std::strtol(p, &end, 10);
+                    if (end == p) { break; }
+                    cfg.kmin_map.push_back(v > 0 ? (int) v : 1);
+                    p = end;
+                }
+            }
+            GGML_LOG_INFO("ggml_cuda: topk_moe expert pruning enabled (mode=%d, thresh=%.4f, kmin=%d, renorm=%u, skip_ids=%u, thresh_map=%zu, kmin_map=%zu)\n",
+                cfg.mode, cfg.thresh, cfg.kmin, cfg.flags & 1u, (cfg.flags & 2u) == 0 ? 1u : 0u,
+                cfg.thresh_map.size(), cfg.kmin_map.size());
         }
         return cfg;
     }();
+
+    int   eff_mode   = prune_env.mode;
+    float eff_thresh = prune_env.thresh;
+    int   eff_kmin   = prune_env.kmin;
+    if (eff_mode != 0 && (!prune_env.thresh_map.empty() || !prune_env.kmin_map.empty())) {
+        auto parse_layer = [](const ggml_tensor * t) -> int {
+            if (!t || !t->name[0]) { return -1; }
+            const char * dash = std::strrchr(t->name, '-');
+            if (!dash || dash[1] < '0' || dash[1] > '9') { return -1; }
+            return std::atoi(dash + 1);
+        };
+        int il = parse_layer(logits);
+        if (il < 0) { il = parse_layer(weights); }
+        if (il < 0) { il = parse_layer(ids); }
+        if (il >= 0) {
+            if ((size_t) il < prune_env.thresh_map.size()) {
+                eff_thresh = prune_env.thresh_map[(size_t) il];
+            }
+            if ((size_t) il < prune_env.kmin_map.size()) {
+                eff_kmin = prune_env.kmin_map[(size_t) il];
+            }
+        }
+        if (eff_kmin >= n_expert_used || (eff_mode == 1 && eff_thresh >= 1.0f)) {
+            eff_mode = 0;
+        }
+    }
 
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
@@ -587,9 +641,9 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
-    config.prune_mode        = prune_env.mode;
-    config.prune_thresh      = prune_env.thresh;
-    config.prune_kmin        = prune_env.kmin;
+    config.prune_mode        = eff_mode;
+    config.prune_thresh      = eff_thresh;
+    config.prune_kmin        = eff_kmin;
     config.prune_flags       = prune_env.flags;
 
     if (bias) {
